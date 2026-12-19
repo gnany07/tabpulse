@@ -26,11 +26,11 @@
 
 body {
   width: 420px;
-  min-height: 560px;
+  height: 600px;
   max-height: 600px;
   background: var(--bg-deep);
   color: var(--text-main);
-  overflow-x: hidden;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
@@ -48,7 +48,8 @@ body {
   display: flex;
   flex-direction: column;
   height: 100%;
-  min-height: 560px;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .hidden {
@@ -539,6 +540,9 @@ body {
 /* Options Drawer */
 .options-drawer {
   background: rgba(19, 27, 46, 0.65);
+  max-height: 175px;
+  overflow-y: auto;
+  flex-shrink: 0;
 }
 
 .options-list {
@@ -615,11 +619,11 @@ body {
 
 /* Preview Section */
 .preview-section {
-  flex: 1;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  min-height: 170px;
+  min-height: 90px;
 }
 
 .preview-summary-badge {

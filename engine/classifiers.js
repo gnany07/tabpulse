@@ -96,7 +96,7 @@
         'research.google', 'ai.meta.com', 'blog.google'
       ],
       strongRegex: /\b(ai|a\.i\.|llm|llms|genai|gen\s*ai|agi|asi|rag|rlhf|dpo|grpo|ppo|sft|lora|qlora|peft|vllm|sglang|gguf|ggml|ollama|mcp|a2a|gpt[\s\-]?\d*[a-z]*|chatgpt|openai|claude|anthropic|gemini|deepmind|mistral|mixtral|llama[\s\-]?\d*|qwen[\s\-]?\d*|deepseek|grok|perplexity|cohere|huggingface|hugging\s*face|langchain|langgraph|llamaindex|autogen|crewai|pydantic\s*ai|dspy|smolagents|pytorch|tensorflow|jax|triton|flash[\s\-]?attention|kv[\s\-]?cache|transformers?|attention\s+is\s+all|diffusion\s+model|stable\s+diffusion|midjourney|flux|sora|whisper|multimodal|vision[\s\-]?language|vlms?|embeddings?|vector\s+db|vector\s+database|vector\s+search|semantic\s+search|fine[\s\-]?tun(?:e|ing|ed)|post[\s\-]?training|pre[\s\-]?training|quantiz(?:e|ation|ed)|speculative\s+decoding|mixture\s+of\s+experts|moe|chain[\s\-]?of[\s\-]?thought|prompt\s+engineering|system\s+prompt|function\s+calling|tool\s+use|tool\s+calling|context\s+window|context\s+engineering|ai\s+agents?|agentic|coding\s+agents?|autonomous\s+agents?|mechanistic\s+interpretability|ai\s+alignment|ai\s+safety|hallucinations?|llm\s+evals?|llm\s+benchmarks?|artificial\s+intelligence|machine\s+learning|deep\s+learning|neural\s+net(?:work)?s?|large\s+language\s+models?|foundation\s+models?|frontier\s+models?|reasoning\s+models?|inference\s+engine|tokeniz(?:er|ation)|karpathy|notebooklm|openrouter|comfyui|copilot|claude\s+code|codex|cursor\s+ai|model\s+context\s+protocol)\b/gi,
-      supportRegex: /\b(ml|nlp|reinforcement\s+learning|supervised\s+learning|unsupervised|backprop|gradient\s+descent|checkpoints?|model\s+weights|billion\s+param|\d+b\s+model|cuda|gpu\s+cluster|tpu|tensors?|inference|tokens?\s+per\s+second|ttft|sonnet|opus|haiku|o1|o3|o4|evals?|benchmarks?|leaderboard|datasets?|synthetic\s+data|distillation|pruning|chunking|rerank(?:er|ing)?|guardrails?|agents?|prompts?|llmops|mlops|autoregressive|softmax|logit|perplexity|alignment|scaling\s+laws?)\b/gi
+      supportRegex: /\b(nlp|reinforcement\s+learning|supervised\s+learning|unsupervised|backprop(?:agation)?|gradient\s+descent|checkpoints?|model\s+weights|billion\s+param|\d+b\s+model|cuda|gpu\s+cluster|tpu|tensors?|inference|tokens?\s+per\s+second|ttft|sonnet|opus|haiku|o1-(?:mini|preview|pro)|o3-(?:mini|pro)|o4-mini|evals?|benchmarks?|leaderboard|datasets?|synthetic\s+data|distillation|pruning|chunking|rerank(?:er|ing)?|guardrails?|agents?|prompts?|llmops|mlops|autoregressive|softmax|logit|perplexity|alignment|scaling\s+laws?)\b/gi
     },
     {
       id: 'dev',
@@ -115,7 +115,7 @@
       softDomains: [
         'github.com', 'aws.amazon.com', 'cloud.google.com', 'azure.microsoft.com'
       ],
-      strongRegex: /\b(pull\s+request|git\s+commit|repository|dockerfile|docker\s+compose|kubernetes|k8s|terraform|ci\/cd|github\s+actions|microservices|rest\s+api|graphql|grpc|websocket|postgresql|mongodb|redis|kafka|typescript|javascript|golang|rustlang|c\+\+|cmake|webpack|vite|nextjs|react\s+hooks|node\.?js|nginx|linux\s+kernel|b[\s\-]?tree|r[\s\-]?tree|distributed\s+systems|system\s+design|leetcode|compiler|debugger|localhost)\b/gi,
+      strongRegex: /(?:\bc\+\+(?:\d{2})?(?![a-z_])|\b(pull\s+request|git\s+commit|repository|dockerfile|docker\s+compose|kubernetes|k8s|terraform|ci\/cd|github\s+actions|microservices|rest\s+api|graphql|grpc|websocket|postgresql|mongodb|redis|kafka|typescript|javascript|golang|rustlang|cmake|webpack|vite|nextjs|react\s+hooks|node\.?js|nginx|linux\s+kernel|b[\s\-]?tree|r[\s\-]?tree|distributed\s+systems|system\s+design|leetcode|compiler|debugger|localhost)\b)/gi,
       supportRegex: /\b(api|sdk|cli|sql|nosql|aws|gcp|azure|cloud|devops|backend|frontend|fullstack|database|schema|migration|deploy|deployment|container|server|endpoint|middleware|runtime|manifest|extension|chrome\s+api|npm|pip|cargo|brew|git)\b/gi
     },
     {
@@ -281,9 +281,21 @@
         return { key: `domain:${b.title.toLowerCase()}`, title: b.title, color: b.color };
       }
 
+      // Handle IPv4 / IPv6 addresses cleanly (avoid splitting 192.168.1.10 into "1")
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[')) {
+        return {
+          key: `domain:${host}`,
+          title: host,
+          color: hashStringToColor(host)
+        };
+      }
+
       // Check suffix match in brand map (e.g., console.aws.amazon.com)
       if (host.endsWith('.aws.amazon.com')) {
         return { key: 'domain:aws', title: 'AWS Cloud', color: 'orange' };
+      }
+      if (host.endsWith('.github.io')) {
+        return { key: 'domain:github-pages', title: 'GitHub Pages', color: 'purple' };
       }
       if (host.endsWith('.edu')) {
         const parts = host.split('.');
@@ -317,6 +329,16 @@
     }
   }
 
+  function isUrlOnlyPattern(pat) {
+    // Patterns containing host/path separators or explicit local hosts should only match URLs, not arbitrary page titles
+    return (
+      pat === 'localhost' ||
+      pat.includes('.') ||
+      pat.includes('/') ||
+      pat.includes(':')
+    );
+  }
+
   /**
    * Matches a tab against user-defined Custom Rules.
    */
@@ -335,11 +357,12 @@
         .filter(Boolean);
 
       for (const pat of patterns) {
+        const urlOnly = isUrlOnlyPattern(pat);
         if (pat.includes('*')) {
           const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
           try {
             const regex = new RegExp(escaped, 'i');
-            if (regex.test(urlLower) || regex.test(titleLower)) {
+            if (regex.test(urlLower) || (!urlOnly && regex.test(titleLower))) {
               return {
                 key: `custom:${rule.name.toLowerCase()}`,
                 title: rule.name,
@@ -348,7 +371,7 @@
               };
             }
           } catch (_) {}
-        } else if (urlLower.includes(pat) || titleLower.includes(pat)) {
+        } else if (urlLower.includes(pat) || (!urlOnly && titleLower.includes(pat))) {
           return {
             key: `custom:${rule.name.toLowerCase()}`,
             title: rule.name,
@@ -384,8 +407,13 @@
     try {
       const parsed = new URL(rawUrl);
       host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+      // Strip Wikipedia's boilerplate /wiki/ prefix so topic keywords can cleanly override softDomain
+      let pathForScore = parsed.pathname;
+      if (host === 'wikipedia.org' || host.endsWith('.wikipedia.org')) {
+        pathForScore = pathForScore.replace(/^\/wiki\//i, '/');
+      }
       // Convert URL path + query into space-separated words for clean word-boundary matching
-      urlPathText = decodeURIComponent(parsed.pathname + ' ' + parsed.search)
+      urlPathText = decodeURIComponent(pathForScore + ' ' + parsed.search)
         .replace(/[-_/+?.=&%]+/g, ' ')
         .toLowerCase();
     } catch (_) {
@@ -400,9 +428,11 @@
       let score = 0;
 
       // 1. Domain signals
-      if (hostMatchesList(host, cat.pureDomains)) {
+      const isPure = hostMatchesList(host, cat.pureDomains);
+      const isSoft = !isPure && hostMatchesList(host, cat.softDomains);
+      if (isPure) {
         score += 12;
-      } else if (hostMatchesList(host, cat.softDomains)) {
+      } else if (isSoft) {
         score += 3;
       }
 
@@ -410,9 +440,19 @@
       if (cat.id === 'ai') {
         if (host.endsWith('.ai') || host.startsWith('ai.')) score += 6;
       } else if (cat.id === 'docs') {
-        if (host.startsWith('docs.') || host.includes('wiki') || host.endsWith('.edu')) score += 4;
+        // Don't double-boost softDomains like wikipedia.org with host.includes('wiki')
+        if (!isSoft && (host.startsWith('docs.') || host.includes('wiki') || host.endsWith('.edu'))) {
+          score += 4;
+        }
       } else if (cat.id === 'dev') {
-        if (host.startsWith('local') || rawUrl.includes(':3000') || rawUrl.includes(':5173') || rawUrl.includes(':8080')) {
+        const isLocalDevHost =
+          host === 'localhost' ||
+          host.endsWith('.localhost') ||
+          host.endsWith('.local') ||
+          /^127\.\d+\.\d+\.\d+$/.test(host) ||
+          /^192\.168\.\d+\.\d+$/.test(host) ||
+          /^10\.\d+\.\d+\.\d+$/.test(host);
+        if (isLocalDevHost || rawUrl.includes(':3000') || rawUrl.includes(':5173') || rawUrl.includes(':8080')) {
           score += 10;
         }
       }
@@ -561,9 +601,10 @@
       }
     }
 
-    // Pass 3: Remaining scattered articles/blog posts -> group into Reading / Articles
+    // Pass 3: Remaining scattered articles/blog posts -> merge into existing News & Reading if combined >= minTabsPerGroup
     const leftoverArticles = Array.from(remaining).filter(isLikelyArticleTab);
-    if (leftoverArticles.length >= minTabsPerGroup) {
+    const existingNewsCount = bucketMap.has('topic:news') ? bucketMap.get('topic:news').tabs.length : 0;
+    if (leftoverArticles.length > 0 && (existingNewsCount + leftoverArticles.length) >= minTabsPerGroup) {
       addTabsToBucket(bucketMap, 'topic:news', '📰 News & Reading', 'pink', leftoverArticles, false);
       for (const t of leftoverArticles) remaining.delete(t);
     }
@@ -616,6 +657,14 @@
     }
   }
 
+  function isTabUrlOrganizable(url) {
+    if (globalScope.TabPulseDedup && typeof globalScope.TabPulseDedup.isOrganizableUrl === 'function') {
+      return globalScope.TabPulseDedup.isOrganizableUrl(url);
+    }
+    if (!url || typeof url !== 'string') return false;
+    return url.startsWith('http://') || url.startsWith('https://') || url.startsWith('file://');
+  }
+
   /**
    * Builds a complete grouping plan for a list of tabs under the chosen strategy.
    * Strategies: 'topic' | 'domain' | 'custom' | 'tree' | 'recency'
@@ -629,23 +678,29 @@
     const eligibleTabs = tabs.filter(t => {
       if (!t || !t.url) return false;
       if (ignorePinned && t.pinned) return false;
-      if (t.url.startsWith('chrome://newtab') || t.url.startsWith('chrome-extension://')) return false;
+      if (!isTabUrlOrganizable(t.url)) return false;
       return true;
     });
 
-    const tabById = new Map();
-    for (const t of eligibleTabs) {
-      tabById.set(t.id, t);
+    // Index ALL tabs (including pinned tabs) so Opener Tree can still trace parent lineage
+    const allTabsById = new Map();
+    for (const t of tabs) {
+      if (t && t.id != null) allTabsById.set(t.id, t);
     }
 
-    function findRootOpener(tab) {
+    function findRootOpenerInfo(tab) {
       let curr = tab;
       const visited = new Set([curr.id]);
-      while (curr.openerTabId && tabById.has(curr.openerTabId) && !visited.has(curr.openerTabId)) {
-        visited.add(curr.openerTabId);
-        curr = tabById.get(curr.openerTabId);
+      while (curr.openerTabId != null && !visited.has(curr.openerTabId)) {
+        if (allTabsById.has(curr.openerTabId)) {
+          visited.add(curr.openerTabId);
+          curr = allTabsById.get(curr.openerTabId);
+        } else {
+          // Parent tab was closed, but siblings sharing this openerTabId still belong together!
+          return { rootTab: null, orphanOpenerId: curr.openerTabId };
+        }
       }
-      return curr;
+      return { rootTab: curr, orphanOpenerId: null };
     }
 
     const bucketMap = new Map();
@@ -654,7 +709,7 @@
     for (const tab of eligibleTabs) {
       let classification = null;
 
-      // Custom rules always take top priority if defined & matched
+      // Custom rules take top priority in 'custom' mode, or in other modes when alwaysApplyCustomRules is enabled
       if (strategy === 'custom' || settings.alwaysApplyCustomRules !== false) {
         classification = matchCustomRules(tab, customRules);
       }
@@ -664,19 +719,44 @@
         continue;
       }
 
+      // In 'custom' strategy, ONLY group tabs that match user-defined custom rules
+      if (strategy === 'custom') {
+        addTabsToBucket(bucketMap, `custom:unmatched:${tab.id}`, 'Ungrouped', 'grey', [tab], false);
+        continue;
+      }
+
       if (strategy === 'domain') {
         const d = getDomainGroup(tab.url);
         addTabsToBucket(bucketMap, d.key, d.title, d.color, [tab], false);
       } else if (strategy === 'tree') {
-        const root = findRootOpener(tab);
-        const rootBrand = getDomainGroup(root.url);
-        const shortTitle = (root.title || rootBrand.title).slice(0, 18).trim();
-        addTabsToBucket(bucketMap, `tree:${root.id}`, `🌿 ${rootBrand.title}: ${shortTitle}`, rootBrand.color, [tab], false);
+        const { rootTab, orphanOpenerId } = findRootOpenerInfo(tab);
+        if (orphanOpenerId != null) {
+          const siblingBrand = getDomainGroup(tab.url);
+          addTabsToBucket(
+            bucketMap,
+            `tree:orphan:${orphanOpenerId}`,
+            `🌿 ${siblingBrand.title} Trail`,
+            siblingBrand.color,
+            [tab],
+            false
+          );
+        } else {
+          const rootBrand = getDomainGroup(rootTab.url);
+          const shortTitle = (rootTab.title || rootBrand.title).slice(0, 18).trim();
+          addTabsToBucket(
+            bucketMap,
+            `tree:${rootTab.id}`,
+            `🌿 ${rootBrand.title}: ${shortTitle}`,
+            rootBrand.color,
+            [tab],
+            false
+          );
+        }
       } else if (strategy === 'recency') {
         const r = getRecencyGroup(tab, nowMs);
         addTabsToBucket(bucketMap, r.key, r.title, r.color, [tab], false);
       } else {
-        // 'topic' or fallback from 'custom'
+        // 'topic' strategy
         const scored = scoreTopicGroup(tab);
         if (scored) {
           addTabsToBucket(bucketMap, scored.key, scored.title, scored.color, [tab], false);
@@ -686,7 +766,7 @@
       }
     }
 
-    // Run dynamic clustering on unmatched tabs in Topic / Custom modes
+    // Run dynamic clustering on unmatched tabs in Topic mode
     if (unmatchedForTopic.length > 0) {
       clusterUnmatchedTabs(unmatchedForTopic, minTabsPerGroup, bucketMap);
     }
@@ -695,6 +775,10 @@
     const ungroupedTabs = [];
 
     for (const bucket of bucketMap.values()) {
+      if (bucket.key.startsWith('custom:unmatched:')) {
+        ungroupedTabs.push(...bucket.tabs);
+        continue;
+      }
       const effectiveMin = (bucket.isCustomRule || strategy === 'recency') ? 1 : minTabsPerGroup;
       if (bucket.tabs.length >= effectiveMin) {
         if (settings.sortWithinGroups !== false) {
@@ -705,6 +789,7 @@
           title: bucket.title,
           color: bucket.color,
           colorHex: bucket.colorHex,
+          windowId: bucket.tabs[0] ? bucket.tabs[0].windowId : undefined,
           tabs: bucket.tabs,
           tabIds: bucket.tabs.map(t => t.id),
           domainsList: Array.from(bucket.domains).slice(0, 4)
@@ -722,6 +807,46 @@
       groupedTabCount: activeGroups.reduce((acc, g) => acc + g.tabs.length, 0),
       groups: activeGroups,
       ungroupedTabs
+    };
+  }
+
+  /**
+   * Builds per-window grouping plans and aggregates them for multi-window ('all') preview,
+   * guaranteeing 100% parity with organizeTabs() which groups within each window independently.
+   */
+  function buildPlanForScope(tabs, strategy = 'topic', settings = {}) {
+    if (settings.scope !== 'all') {
+      return buildGroupingPlan(tabs, strategy, settings);
+    }
+
+    const byWindow = new Map();
+    for (const t of tabs) {
+      const wid = t.windowId != null ? t.windowId : 0;
+      if (!byWindow.has(wid)) byWindow.set(wid, []);
+      byWindow.get(wid).push(t);
+    }
+
+    let totalEligibleTabs = 0;
+    const allGroups = [];
+    const allUngrouped = [];
+
+    for (const [wid, winTabs] of byWindow.entries()) {
+      const winPlan = buildGroupingPlan(winTabs, strategy, settings);
+      totalEligibleTabs += winPlan.totalEligibleTabs;
+      for (const g of winPlan.groups) {
+        allGroups.push({ ...g, windowId: wid });
+      }
+      allUngrouped.push(...winPlan.ungroupedTabs);
+    }
+
+    allGroups.sort((a, b) => b.tabs.length - a.tabs.length);
+
+    return {
+      strategy,
+      totalEligibleTabs,
+      groupedTabCount: allGroups.reduce((acc, g) => acc + g.tabs.length, 0),
+      groups: allGroups,
+      ungroupedTabs: allUngrouped
     };
   }
 
@@ -749,6 +874,7 @@
     getRecencyGroup,
     matchCustomRules,
     buildGroupingPlan,
+    buildPlanForScope,
     classifySingleTab
   };
 

@@ -95,6 +95,27 @@
   const toastBanner = document.getElementById('toastBanner');
   const toastText = document.getElementById('toastText');
   let toastTimeout = null;
+  let refreshDebounceTimer = null;
+  let refreshSeq = 0;
+
+  function isSidePanelView() {
+    try {
+      if (chrome.extension && typeof chrome.extension.getViews === 'function') {
+        const popups = chrome.extension.getViews({ type: 'popup' });
+        if (Array.isArray(popups) && popups.includes(window)) return false;
+      }
+    } catch (_) {}
+    return typeof window !== 'undefined' && window.innerHeight >= 620;
+  }
+
+  function updateDupDrawerToggleLabel() {
+    if (!dupDrawer.classList.contains('hidden')) {
+      toggleDupDrawerBtn.textContent = 'Hide ▴';
+      return;
+    }
+    const dupCount = currentState && currentState.dedup ? currentState.dedup.totalDuplicateTabsToClose : 0;
+    toggleDupDrawerBtn.textContent = dupCount > 0 ? 'Inspect ▾' : 'Filters ▾';
+  }
 
   function showToast(message) {
     toastText.textContent = message;
@@ -114,11 +135,29 @@
   }
 
   async function refreshState() {
+    const seq = ++refreshSeq;
     const win = await chrome.windows.getCurrent();
     const res = await sendMsg({ type: 'GET_STATE', windowId: win.id });
+    if (seq !== refreshSeq) return; // Discard stale out-of-order responses
     if (!res || !res.ok) return;
     currentState = res;
     renderUI();
+    if (tabSearchInput && tabSearchInput.value && tabSearchInput.value.trim()) {
+      renderSearchResults(tabSearchInput.value);
+    }
+  }
+
+  function scheduleRefresh(delayMs = 150) {
+    if (refreshDebounceTimer) clearTimeout(refreshDebounceTimer);
+    refreshDebounceTimer = setTimeout(() => {
+      refreshDebounceTimer = null;
+      refreshState();
+    }, delayMs);
+  }
+
+  // Hide "Open in Side Panel" button when already running inside the persistent Side Panel
+  if (isSidePanelView() && openSidePanelBtn) {
+    openSidePanelBtn.classList.add('hidden');
   }
 
   function renderUI() {
@@ -175,6 +214,7 @@
       dupHeading.textContent = `${dupCount} Duplicate Tab${dupCount > 1 ? 's' : ''} Found`;
       dupSubheading.textContent = `Across ${dedup.clusters.length} URL cluster${dedup.clusters.length > 1 ? 's' : ''}`;
       toggleDupDrawerBtn.classList.remove('hidden');
+      updateDupDrawerToggleLabel();
       cleanAllDupsBtn.classList.remove('hidden');
       cleanAllDupsBtn.textContent = `🧹 Clean ${dupCount}`;
       renderDuplicateClusters(dedup.clusters);
@@ -184,7 +224,7 @@
       dupSubheading.textContent = 'Your workspace is clean & deduplicated';
       cleanAllDupsBtn.classList.add('hidden');
       toggleDupDrawerBtn.classList.remove('hidden');
-      toggleDupDrawerBtn.textContent = dupDrawer.classList.contains('hidden') ? 'Filters ▾' : 'Hide ▴';
+      updateDupDrawerToggleLabel();
       dupClustersList.innerHTML = '<div style="font-size:11px;color:#6ee7b7;padding:4px 2px;">✓ No duplicate clusters detected with current filters.</div>';
     }
 
@@ -272,7 +312,12 @@
       delBtn.title = 'Delete custom rule';
       delBtn.addEventListener('click', async () => {
         const nextRules = (currentState.settings.customRules || []).filter(r => r.id !== rule.id);
-        await sendMsg({ type: 'UPDATE_SETTINGS', settings: { customRules: nextRules } });
+        await sendMsg({
+          type: 'UPDATE_SETTINGS',
+          windowId: currentState.windowId,
+          settings: { customRules: nextRules },
+          triggerAutoOrganize: Boolean(currentState && currentState.settings.autoMode)
+        });
         await refreshState();
       });
       chip.appendChild(delBtn);
@@ -319,7 +364,7 @@
       groupOneBtn.addEventListener('click', async () => {
         await sendMsg({
           type: 'ORGANIZE_SINGLE_GROUP',
-          windowId: currentState.windowId,
+          windowId: grp.windowId || currentState.windowId,
           tabIds: grp.tabIds,
           title: grp.title,
           color: grp.color
@@ -353,6 +398,7 @@
     const nextAuto = !currentState.settings.autoMode;
     const res = await sendMsg({
       type: 'UPDATE_SETTINGS',
+      windowId: currentState.windowId,
       settings: { autoMode: nextAuto },
       triggerAutoOrganize: nextAuto,
       triggerAutoCleanDups: nextAuto && currentState.settings.autoPreventDuplicates
@@ -369,11 +415,12 @@
   scopeToggleBtn.addEventListener('click', async () => {
     if (!currentState) return;
     const nextScope = currentState.settings.scope === 'all' ? 'current' : 'all';
-    await sendMsg({ type: 'UPDATE_SETTINGS', settings: { scope: nextScope } });
+    await sendMsg({ type: 'UPDATE_SETTINGS', windowId: currentState.windowId, settings: { scope: nextScope } });
     await refreshState();
   });
 
   openSidePanelBtn.addEventListener('click', async () => {
+    if (isSidePanelView()) return;
     if (chrome.sidePanel && chrome.sidePanel.open) {
       try {
         const win = await chrome.windows.getCurrent();
@@ -387,7 +434,7 @@
 
   toggleDupDrawerBtn.addEventListener('click', () => {
     dupDrawer.classList.toggle('hidden');
-    toggleDupDrawerBtn.textContent = dupDrawer.classList.contains('hidden') ? 'Inspect ▾' : 'Hide ▴';
+    updateDupDrawerToggleLabel();
   });
 
   cleanAllDupsBtn.addEventListener('click', async () => {
@@ -405,6 +452,7 @@
     optAutoPreventDups.checked = enabled;
     const res = await sendMsg({
       type: 'UPDATE_SETTINGS',
+      windowId: currentState ? currentState.windowId : null,
       settings: { autoPreventDuplicates: enabled },
       triggerAutoCleanDups: enabled
     });
@@ -422,6 +470,7 @@
     el.addEventListener('change', async () => {
       await sendMsg({
         type: 'UPDATE_SETTINGS',
+        windowId: currentState ? currentState.windowId : null,
         settings: {
           smartNormalize: optSmartNormalize.checked,
           ignoreHash: optIgnoreHash.checked,
@@ -439,6 +488,7 @@
       const strategy = btn.dataset.strategy;
       await sendMsg({
         type: 'UPDATE_SETTINGS',
+        windowId: currentState ? currentState.windowId : null,
         settings: { strategy },
         triggerAutoOrganize: currentState && currentState.settings.autoMode
       });
@@ -459,6 +509,7 @@
       optQuickAutoCleanDups.checked = optAutoPreventDups.checked;
       const res = await sendMsg({
         type: 'UPDATE_SETTINGS',
+        windowId: currentState ? currentState.windowId : null,
         settings: {
           minTabsPerGroup: Number(optMinTabs.value),
           autoCollapseInactive: optAutoCollapse.checked,
@@ -556,20 +607,29 @@
     };
     await sendMsg({
       type: 'UPDATE_SETTINGS',
+      windowId: currentState ? currentState.windowId : null,
       settings: {
-        customRules: [newRule, ...existingRules],
-        strategy: 'custom'
-      }
+        customRules: [newRule, ...existingRules]
+      },
+      triggerAutoOrganize: Boolean(currentState && currentState.settings.autoMode)
     });
     closeRuleModal();
     showToast(`Added custom rule "${name}"`);
     await refreshState();
   });
 
-  // Live refresh when tabs change while popup/sidepanel is open
-  chrome.tabs.onUpdated.addListener(() => refreshState());
-  chrome.tabs.onRemoved.addListener(() => refreshState());
-  chrome.tabs.onCreated.addListener(() => refreshState());
+  // Debounced live refresh when tabs or groups change while popup/sidepanel is open
+  chrome.tabs.onUpdated.addListener(() => scheduleRefresh(150));
+  chrome.tabs.onRemoved.addListener(() => scheduleRefresh(150));
+  chrome.tabs.onCreated.addListener(() => scheduleRefresh(150));
+  if (chrome.tabs.onActivated) {
+    chrome.tabs.onActivated.addListener(() => scheduleRefresh(150));
+  }
+  if (chrome.tabGroups) {
+    if (chrome.tabGroups.onCreated) chrome.tabGroups.onCreated.addListener(() => scheduleRefresh(150));
+    if (chrome.tabGroups.onUpdated) chrome.tabGroups.onUpdated.addListener(() => scheduleRefresh(150));
+    if (chrome.tabGroups.onRemoved) chrome.tabGroups.onRemoved.addListener(() => scheduleRefresh(150));
+  }
 
   // --- Instant Cross-Window Tab Search ---
   function renderSearchResults(queryText) {
@@ -611,7 +671,9 @@
 
       row.querySelector('.search-result-main').addEventListener('click', async () => {
         await sendMsg({ type: 'JUMP_TO_TAB', tabId: tab.id, windowId: tab.windowId });
-        window.close();
+        if (!isSidePanelView()) {
+          window.close();
+        }
       });
 
       row.querySelector('.search-close-tab').addEventListener('click', async (e) => {

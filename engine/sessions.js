@@ -105,7 +105,7 @@
         createdTabId = created.id;
       }
 
-      if (item.groupKey && item.groupInfo) {
+      if (!item.pinned && item.groupKey && item.groupInfo) {
         if (!groupedBuckets.has(item.groupKey)) {
           groupedBuckets.set(item.groupKey, { info: item.groupInfo, tabIds: [] });
         }
@@ -113,21 +113,25 @@
       }
     }
 
+    const activeWinTabs = await chrome.tabs.query({ windowId: targetWindowId, active: true });
+    const activeTabIds = new Set(activeWinTabs.map(t => t.id));
+
     for (const bucket of groupedBuckets.values()) {
       try {
         const gid = await chrome.tabs.group({
           createProperties: { windowId: targetWindowId },
           tabIds: bucket.tabIds
         });
+        const containsActive = bucket.tabIds.some(id => activeTabIds.has(id));
         await chrome.tabGroups.update(gid, {
           title: bucket.info.title,
           color: bucket.info.color,
-          collapsed: false
+          collapsed: Boolean(bucket.info.collapsed) && !containsActive
         });
       } catch (_) {}
     }
 
-    return { ok: true, restoredTabs: session.tabs.length, name: session.name };
+    return { ok: true, restoredTabs: session.tabs.length, name: session.name, windowId: targetWindowId };
   }
 
   async function deleteSession(sessionId) {

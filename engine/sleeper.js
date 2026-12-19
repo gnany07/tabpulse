@@ -3,6 +3,8 @@
 // Tabs stay in their Chrome Tab Groups and wake up automatically on click!
 
 (function (globalScope) {
+  const FOCUS_SNAPSHOT_KEY = 'tabpulse_focus_snapshot';
+
   const DISTRACTION_DOMAINS = [
     'x.com', 'twitter.com', 'reddit.com', 'instagram.com', 'facebook.com',
     'tiktok.com', 'threads.net', 'bsky.app', 'pinterest.com', 'tumblr.com',
@@ -12,33 +14,49 @@
     'etsy.com', 'aliexpress.com', 'espn.com', 'news.ycombinator.com', '9gag.com'
   ];
 
+  // Multi-topic domains where an educational/dev/AI page shouldn't be flagged as a distraction
+  const EDUCATIONAL_OVERRIDE_DOMAINS = new Set(['youtube.com', 'reddit.com', 'news.ycombinator.com', 'x.com', 'twitter.com']);
+
   const DISTRACTION_GROUP_KEYWORDS = [
     'media', 'music', 'social', 'comms', 'shopping', 'deals', 'news',
     'youtube', 'netflix', 'reddit', 'twitter', 'x / twitter', 'instagram',
     'twitch', 'amazon', 'paused (focus)'
   ];
 
-  const WORK_GROUP_KEYWORDS = [
-    'ai', 'llm', 'dev', 'cloud', 'docs', 'research', 'work', 'productivity', 'github', 'localhost'
-  ];
+  // Word-boundary regex prevents substring false positives like "ai" matching "Retail" or "Gmail"
+  const WORK_GROUP_REGEX = /\b(ai|llm|dev|cloud|docs|research|work|productivity|github|localhost)\b/i;
 
   const AVG_MB_PER_TAB = 95;
 
   function isDistractionTab(tab) {
     if (!tab || !tab.url) return false;
+    let host = '';
     try {
-      const host = new URL(tab.url).hostname.toLowerCase().replace(/^www\./, '');
+      host = new URL(tab.url).hostname.toLowerCase().replace(/^www\./, '');
+    } catch (_) {}
+
+    let topic = null;
+    if (globalScope.TabPulseClassifier) {
+      topic = globalScope.TabPulseClassifier.scoreTopicGroup(tab);
+      if (topic && ['topic:media', 'topic:social', 'topic:shopping', 'topic:news'].includes(topic.key)) {
+        return true;
+      }
+      // Don't pause educational/work YouTube videos or dev Reddit/HN threads classified as AI/Dev/Docs/Work
+      if (
+        topic &&
+        ['topic:ai', 'topic:dev', 'topic:docs', 'topic:work'].includes(topic.key) &&
+        EDUCATIONAL_OVERRIDE_DOMAINS.has(host)
+      ) {
+        return false;
+      }
+    }
+
+    if (host) {
       for (const dom of DISTRACTION_DOMAINS) {
         if (host === dom || host.endsWith('.' + dom)) return true;
       }
-    } catch (_) {}
-
-    if (globalScope.TabPulseClassifier) {
-      const topic = globalScope.TabPulseClassifier.scoreTopicGroup(tab);
-      if (topic && ['topic:media', 'topic:social', 'topic:shopping'].includes(topic.key)) {
-        return true;
-      }
     }
+
     return false;
   }
 
@@ -47,6 +65,8 @@
     if (tab.active) return false;
     if (tab.discarded) return false;
     if (tab.audible) return false; // Never sleep music, videos, or active calls!
+    if (tab.autoDiscardable === false) return false; // Respect browser/user discard protection
+    if (tab.status === 'loading') return false; // Never abort tabs that are still loading
     if (settings.ignorePinned !== false && tab.pinned) return false;
     if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://') || tab.url.startsWith('about:')) {
       return false;
@@ -61,9 +81,9 @@
     return `${Math.round(mb)} MB`;
   }
 
-  function getRamStats(tabs = []) {
+  function getRamStats(tabs = [], settings = {}) {
     const sleepingCount = tabs.filter(t => t && t.discarded).length;
-    const eligibleToSleepCount = tabs.filter(t => isSleepEligible(t)).length;
+    const eligibleToSleepCount = tabs.filter(t => isSleepEligible(t, settings)).length;
     const estimatedSavedMB = sleepingCount * AVG_MB_PER_TAB;
     return {
       sleepingCount,
@@ -106,10 +126,11 @@
 
   /**
    * Focus Mode:
-   * 1. Finds all distracting tabs (X/Twitter, YouTube, Reddit, Social, Shopping, Media).
-   * 2. If the currently active tab is a distraction, switches focus to a work/non-distraction tab first.
-   * 3. Groups all distraction tabs into a collapsed "🎯 Paused (Focus)" group & sleeps them to free RAM.
-   * 4. Expands work/dev/AI/docs groups so you can focus immediately.
+   * 1. Finds all distracting tabs (X/Twitter, YouTube, Reddit, Social, Shopping, Media, News).
+   * 2. Saves their original group metadata so exiting Focus Mode restores them cleanly.
+   * 3. If the currently active tab is a distraction, switches focus to a work/non-distraction tab first.
+   * 4. Groups all distraction tabs into a collapsed "🎯 Paused (Focus)" group & sleeps them to free RAM.
+   * 5. Expands work/dev/AI/docs groups so you can focus immediately.
    */
   async function activateFocusMode(windowId = null, settings = {}) {
     const targetWindows = windowId
@@ -119,10 +140,12 @@
     let totalGroupedDistractions = 0;
     let totalCollapsedGroups = 0;
     let totalSleptTabs = 0;
+    const savedTabRecords = [];
 
     for (const win of targetWindows) {
       const tabs = await chrome.tabs.query({ windowId: win.id });
       const groups = await chrome.tabGroups.query({ windowId: win.id });
+      const groupById = new Map(groups.map(g => [g.id, g]));
 
       const distractionGroupIds = new Set();
       for (const g of groups) {
@@ -133,12 +156,26 @@
       }
 
       const distractionTabs = tabs.filter(t => {
-        if (settings.ignorePinned !== false && t.pinned) return false;
+        if (t.pinned) return false; // Chrome cannot group pinned tabs
         if (!t.url || t.url.startsWith('chrome://') || t.url.startsWith('chrome-extension://')) return false;
         return distractionGroupIds.has(t.groupId) || isDistractionTab(t);
       });
 
       if (distractionTabs.length > 0) {
+        // Record pre-Focus group state for clean restoration on deactivateFocusMode()
+        for (const t of distractionTabs) {
+          const origGroup = t.groupId && t.groupId !== -1 ? groupById.get(t.groupId) : null;
+          const isAlreadyFocusGroup = origGroup && (origGroup.title || '').toLowerCase().includes('paused (focus)');
+          savedTabRecords.push({
+            id: t.id,
+            windowId: win.id,
+            groupId: origGroup && !isAlreadyFocusGroup ? origGroup.id : -1,
+            groupInfo: origGroup && !isAlreadyFocusGroup
+              ? { title: origGroup.title || '', color: origGroup.color || 'grey', collapsed: Boolean(origGroup.collapsed) }
+              : null
+          });
+        }
+
         const distractionTabIdSet = new Set(distractionTabs.map(t => t.id));
 
         // If user is currently viewing a distraction tab (e.g. x.com), switch to a non-distraction tab first
@@ -159,7 +196,11 @@
         try {
           let focusGroupId;
           if (existingFocusGroup) {
-            focusGroupId = await chrome.tabs.group({ groupId: existingFocusGroup.id, tabIds });
+            try {
+              focusGroupId = await chrome.tabs.group({ groupId: existingFocusGroup.id, tabIds });
+            } catch (_) {
+              focusGroupId = await chrome.tabs.group({ createProperties: { windowId: win.id }, tabIds });
+            }
           } else {
             focusGroupId = await chrome.tabs.group({
               createProperties: { windowId: win.id },
@@ -195,16 +236,23 @@
         }
       }
 
-      // Expand work/dev/AI/docs groups so they are ready for deep work
+      // Expand work/dev/AI/docs groups so they are ready for deep work (word-boundary matched!)
       const latestGroups = await chrome.tabGroups.query({ windowId: win.id });
       for (const g of latestGroups) {
-        const titleLower = (g.title || '').toLowerCase();
-        if (WORK_GROUP_KEYWORDS.some(k => titleLower.includes(k)) && g.collapsed) {
+        const title = g.title || '';
+        if (title.toLowerCase().includes('paused (focus)')) continue;
+        if (WORK_GROUP_REGEX.test(title) && g.collapsed) {
           try {
             await chrome.tabGroups.update(g.id, { collapsed: false });
           } catch (_) {}
         }
       }
+    }
+
+    if (savedTabRecords.length > 0) {
+      try {
+        await chrome.storage.local.set({ [FOCUS_SNAPSHOT_KEY]: { timestamp: Date.now(), tabs: savedTabRecords } });
+      } catch (_) {}
     }
 
     return {
@@ -216,27 +264,101 @@
   }
 
   /**
-   * Exits Focus Mode: expands (or ungroups) the "🎯 Paused (Focus)" group so distractions are accessible again.
+   * Exits Focus Mode: restores distraction tabs back to their pre-Focus groups (or ungroups them)
+   * so no tabs stay trapped in the grey "🎯 Paused (Focus)" group.
    */
   async function deactivateFocusMode(windowId = null) {
     const query = windowId ? { windowId } : {};
     const groups = await chrome.tabGroups.query(query);
+    const focusGroupIds = new Set(
+      groups
+        .filter(g => (g.title || '').toLowerCase().includes('paused (focus)'))
+        .map(g => g.id)
+    );
+
+    const data = await chrome.storage.local.get(FOCUS_SNAPSHOT_KEY);
+    const snapshot = data && data[FOCUS_SNAPSHOT_KEY];
+    const allLiveTabs = await chrome.tabs.query(query);
+    const liveById = new Map(allLiveTabs.map(t => [t.id, t]));
+    const handledTabIds = new Set();
     let restoredGroups = 0;
 
-    for (const g of groups) {
-      if ((g.title || '').toLowerCase().includes('paused (focus)')) {
+    if (snapshot && Array.isArray(snapshot.tabs) && snapshot.tabs.length > 0) {
+      const toUngroup = [];
+      const byOrigGroup = new Map();
+
+      for (const rec of snapshot.tabs) {
+        const live = liveById.get(rec.id);
+        if (!live || live.pinned) continue;
+        // Only touch tabs that are still inside a Focus group
+        if (!focusGroupIds.has(live.groupId)) continue;
+        handledTabIds.add(live.id);
+
+        if (rec.groupInfo) {
+          const key = `${live.windowId}:${rec.groupInfo.title.toLowerCase()}`;
+          if (!byOrigGroup.has(key)) {
+            byOrigGroup.set(key, { windowId: live.windowId, info: rec.groupInfo, tabIds: [] });
+          }
+          byOrigGroup.get(key).tabIds.push(live.id);
+        } else {
+          toUngroup.push(live.id);
+        }
+      }
+
+      if (toUngroup.length > 0) {
         try {
-          await chrome.tabGroups.update(g.id, { collapsed: false });
+          await chrome.tabs.ungroup(toUngroup);
+        } catch (_) {}
+      }
+
+      for (const grp of byOrigGroup.values()) {
+        if (grp.tabIds.length === 0) continue;
+        try {
+          const liveWinGroups = await chrome.tabGroups.query({ windowId: grp.windowId });
+          const existing = liveWinGroups.find(
+            g => (g.title || '').trim().toLowerCase() === grp.info.title.trim().toLowerCase()
+          );
+          let gid;
+          if (existing) {
+            gid = await chrome.tabs.group({ groupId: existing.id, tabIds: grp.tabIds });
+          } else {
+            gid = await chrome.tabs.group({
+              createProperties: { windowId: grp.windowId },
+              tabIds: grp.tabIds
+            });
+          }
+          await chrome.tabGroups.update(gid, {
+            title: grp.info.title,
+            color: grp.info.color,
+            collapsed: false
+          });
           restoredGroups++;
         } catch (_) {}
       }
     }
+
+    // Ungroup any remaining tabs left in a "🎯 Paused (Focus)" group (e.g. if snapshot was missing)
+    const remainingFocusTabs = allLiveTabs
+      .filter(t => !t.pinned && focusGroupIds.has(t.groupId) && !handledTabIds.has(t.id))
+      .map(t => t.id);
+
+    if (remainingFocusTabs.length > 0) {
+      try {
+        await chrome.tabs.ungroup(remainingFocusTabs);
+        restoredGroups++;
+      } catch (_) {}
+    }
+
+    try {
+      await chrome.storage.local.remove(FOCUS_SNAPSHOT_KEY);
+    } catch (_) {}
 
     return { restoredGroups };
   }
 
   const api = {
     AVG_MB_PER_TAB,
+    FOCUS_SNAPSHOT_KEY,
     DISTRACTION_DOMAINS,
     isDistractionTab,
     isSleepEligible,

@@ -16,6 +16,7 @@ importScripts(
 
 const SETTINGS_KEY = 'tabpulse_settings';
 const AUTO_SLEEP_ALARM = 'tabpulse_auto_sleep_alarm';
+const WORKSPACE_RESTORE_SUPPRESS_MS = 12000;
 
 const DEFAULT_SETTINGS = {
   autoMode: false,
@@ -57,52 +58,117 @@ const DEFAULT_SETTINGS = {
 };
 
 let cachedSettings = { ...DEFAULT_SETTINGS };
-let autoOrganizeTimer = null;
+let settingsLoaded = false;
+let settingsLoadPromise = null;
+const autoOrganizeTimers = new Map(); // windowId -> timeoutId
+const organizingWindows = new Set();
+const suppressedAutoWindows = new Map(); // windowId -> timestampMs (e.g. during Workspace Restore)
+let isRestoringWorkspace = false;
 let badgeUpdateTimer = null;
-let isOrganizingNow = false;
 
-async function loadSettings() {
-  try {
-    const res = await chrome.storage.local.get(SETTINGS_KEY);
-    if (res && res[SETTINGS_KEY]) {
-      cachedSettings = { ...DEFAULT_SETTINGS, ...res[SETTINGS_KEY] };
-    } else {
-      await chrome.storage.local.set({ [SETTINGS_KEY]: DEFAULT_SETTINGS });
-      cachedSettings = { ...DEFAULT_SETTINGS };
+async function loadSettings(force = false) {
+  if (settingsLoaded && !force) return cachedSettings;
+  if (settingsLoadPromise && !force) return settingsLoadPromise;
+
+  settingsLoadPromise = (async () => {
+    try {
+      const res = await chrome.storage.local.get(SETTINGS_KEY);
+      if (res && res[SETTINGS_KEY]) {
+        cachedSettings = { ...DEFAULT_SETTINGS, ...res[SETTINGS_KEY] };
+      } else {
+        await chrome.storage.local.set({ [SETTINGS_KEY]: DEFAULT_SETTINGS });
+        cachedSettings = { ...DEFAULT_SETTINGS };
+      }
+      settingsLoaded = true;
+    } catch (err) {
+      console.warn('TabPulse: Failed to load settings', err);
+    } finally {
+      settingsLoadPromise = null;
     }
-  } catch (err) {
-    console.warn('TabPulse: Failed to load settings', err);
+    return cachedSettings;
+  })();
+
+  return settingsLoadPromise;
+}
+
+async function ensureSettingsLoaded() {
+  if (!settingsLoaded) {
+    await loadSettings(false);
   }
   return cachedSettings;
 }
 
 async function saveSettings(partial) {
+  await ensureSettingsLoaded();
+  const prevAutoSleep = Number(cachedSettings.autoSleepMinutes) || 0;
   cachedSettings = { ...cachedSettings, ...partial };
   await chrome.storage.local.set({ [SETTINGS_KEY]: cachedSettings });
-  syncAutoSleepAlarm();
+  const nextAutoSleep = Number(cachedSettings.autoSleepMinutes) || 0;
+  if (nextAutoSleep !== prevAutoSleep) {
+    await syncAutoSleepAlarm();
+  }
   scheduleBadgeUpdate();
   return cachedSettings;
 }
 
-function syncAutoSleepAlarm() {
+/**
+ * Ensures the Auto-Sleep alarm exists when autoSleepMinutes > 0 without
+ * resetting an already-running alarm countdown on unrelated setting changes.
+ */
+async function syncAutoSleepAlarm() {
   if (!chrome.alarms) return;
   if (Number(cachedSettings.autoSleepMinutes) > 0) {
-    chrome.alarms.create(AUTO_SLEEP_ALARM, { periodInMinutes: 5 });
+    try {
+      const existing = typeof chrome.alarms.get === 'function'
+        ? await chrome.alarms.get(AUTO_SLEEP_ALARM)
+        : null;
+      if (!existing) {
+        chrome.alarms.create(AUTO_SLEEP_ALARM, { periodInMinutes: 5 });
+      }
+    } catch (_) {
+      chrome.alarms.create(AUTO_SLEEP_ALARM, { periodInMinutes: 5 });
+    }
   } else {
     chrome.alarms.clear(AUTO_SLEEP_ALARM);
   }
 }
 
+async function getSafeTargetWindowId(preferredWindowId = null) {
+  if (preferredWindowId != null) return preferredWindowId;
+  try {
+    const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
+    if (win && win.id != null) return win.id;
+  } catch (_) {}
+  try {
+    const all = await chrome.windows.getAll({ windowTypes: ['normal'] });
+    if (all && all.length > 0) return all[0].id;
+  } catch (_) {}
+  return null;
+}
+
+function isWindowAutoSuppressed(windowId) {
+  if (isRestoringWorkspace) return true;
+  if (windowId == null) return false;
+  const until = suppressedAutoWindows.get(windowId);
+  if (!until) return false;
+  if (Date.now() < until) return true;
+  suppressedAutoWindows.delete(windowId);
+  return false;
+}
+
+// Kick off eager load on Service Worker startup
+ensureSettingsLoaded();
+
 // Initialize on install / startup
 chrome.runtime.onInstalled.addListener(async () => {
-  await loadSettings();
-  syncAutoSleepAlarm();
+  await loadSettings(true);
+  await syncAutoSleepAlarm();
   await updateDuplicateBadge();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await loadSettings();
-  syncAutoSleepAlarm();
+  await loadSettings(true);
+  await syncAutoSleepAlarm();
   await updateDuplicateBadge();
 });
 
@@ -110,18 +176,24 @@ chrome.runtime.onStartup.addListener(async () => {
 if (chrome.alarms) {
   chrome.alarms.onAlarm.addListener(async (alarm) => {
     if (alarm.name !== AUTO_SLEEP_ALARM) return;
-    await loadSettings();
+    await loadSettings(true);
     const idleMins = Number(cachedSettings.autoSleepMinutes) || 0;
     if (idleMins > 0) {
-      await self.TabPulseSleeper.sleepInactiveTabs(null, cachedSettings, idleMins);
+      const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId();
+      await self.TabPulseSleeper.sleepInactiveTabs(targetWinId, cachedSettings, idleMins);
     }
   });
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[SETTINGS_KEY]) {
+    const prevAutoSleep = Number(cachedSettings.autoSleepMinutes) || 0;
     cachedSettings = { ...DEFAULT_SETTINGS, ...changes[SETTINGS_KEY].newValue };
-    syncAutoSleepAlarm();
+    settingsLoaded = true;
+    const nextAutoSleep = Number(cachedSettings.autoSleepMinutes) || 0;
+    if (nextAutoSleep !== prevAutoSleep) {
+      syncAutoSleepAlarm();
+    }
     scheduleBadgeUpdate();
   }
 });
@@ -131,6 +203,8 @@ chrome.storage.onChanged.addListener((changes, area) => {
  */
 async function updateDuplicateBadge() {
   try {
+    await ensureSettingsLoaded();
+
     // 1. Update toolbar icon & tooltip for Focus Mode vs Normal Mode
     if (cachedSettings.focusModeActive) {
       await chrome.action.setIcon({
@@ -185,18 +259,52 @@ function scheduleBadgeUpdate() {
 }
 
 /**
+ * Safely removes tab IDs one-by-one if batch removal encounters a stale/already-closed tab.
+ */
+async function safeRemoveTabs(tabIds) {
+  if (!Array.isArray(tabIds) || tabIds.length === 0) return 0;
+  const uniqueIds = Array.from(new Set(tabIds)).filter(id => typeof id === 'number');
+  if (uniqueIds.length === 0) return 0;
+
+  try {
+    const existing = await chrome.tabs.query({});
+    const existingSet = new Set(existing.map(t => t.id));
+    const validIds = uniqueIds.filter(id => existingSet.has(id));
+    if (validIds.length === 0) return 0;
+
+    try {
+      await chrome.tabs.remove(validIds);
+      return validIds.length;
+    } catch (_) {
+      // Fallback: remove individually so one closed tab doesn't abort the rest
+      let removed = 0;
+      for (const id of validIds) {
+        try {
+          await chrome.tabs.remove(id);
+          removed++;
+        } catch (_) {}
+      }
+      return removed;
+    }
+  } catch (err) {
+    console.warn('TabPulse: Safe tab remove failed', err);
+    return 0;
+  }
+}
+
+/**
  * Cleans all duplicate tabs in the configured scope.
  */
 async function cleanDuplicatesInScope(windowId = null) {
   try {
+    await ensureSettingsLoaded();
     const query = cachedSettings.scope === 'all'
       ? {}
       : (windowId ? { windowId } : { lastFocusedWindow: true });
     const tabs = await chrome.tabs.query(query);
     const dedup = self.TabPulseDedup.findDuplicateClusters(tabs, cachedSettings);
     if (dedup.allCloseTabIds.length > 0) {
-      await chrome.tabs.remove(dedup.allCloseTabIds);
-      return dedup.allCloseTabIds.length;
+      return await safeRemoveTabs(dedup.allCloseTabIds);
     }
     return 0;
   } catch (err) {
@@ -206,15 +314,25 @@ async function cleanDuplicatesInScope(windowId = null) {
 }
 
 /**
- * Debounced Auto-Mode organizer (and optional duplicate cleaner) for a window.
+ * Per-window debounced Auto-Mode organizer (and optional duplicate cleaner).
+ * Using a per-window timer map prevents tab updates in Window 2 from cancelling Window 1.
  */
 function scheduleAutoOrganize(windowId) {
-  if (!cachedSettings.autoMode || isOrganizingNow) return;
-  if (autoOrganizeTimer) clearTimeout(autoOrganizeTimer);
+  if (windowId == null) return;
+  if (!cachedSettings.autoMode || organizingWindows.has(windowId) || isWindowAutoSuppressed(windowId)) {
+    return;
+  }
+  if (autoOrganizeTimers.has(windowId)) {
+    clearTimeout(autoOrganizeTimers.get(windowId));
+  }
 
-  autoOrganizeTimer = setTimeout(async () => {
-    if (!cachedSettings.autoMode || isOrganizingNow) return;
-    isOrganizingNow = true;
+  const timerId = setTimeout(async () => {
+    autoOrganizeTimers.delete(windowId);
+    await ensureSettingsLoaded();
+    if (!cachedSettings.autoMode || organizingWindows.has(windowId) || isWindowAutoSuppressed(windowId)) {
+      return;
+    }
+    organizingWindows.add(windowId);
     try {
       if (cachedSettings.autoPreventDuplicates) {
         await cleanDuplicatesInScope(windowId);
@@ -228,19 +346,23 @@ function scheduleAutoOrganize(windowId) {
     } catch (err) {
       console.warn('TabPulse: Auto organize failed', err);
     } finally {
-      isOrganizingNow = false;
+      organizingWindows.delete(windowId);
       scheduleBadgeUpdate();
     }
   }, 550);
+
+  autoOrganizeTimers.set(windowId, timerId);
 }
 
-// Tab Event Listeners
+// Tab Event Listeners — all await ensureSettingsLoaded() to survive MV3 Service Worker cold starts!
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (!changeInfo.url && changeInfo.status !== 'complete') return;
+  if (!changeInfo.url && !changeInfo.title && changeInfo.status !== 'complete') return;
+  await ensureSettingsLoaded();
   scheduleBadgeUpdate();
 
   if (!cachedSettings.autoMode) return;
   if (!tab || !tab.url || !self.TabPulseDedup.isOrganizableUrl(tab.url)) return;
+  if (isWindowAutoSuppressed(tab.windowId)) return;
 
   // Auto-Clean / Prevent Duplicate Tabs in Auto Mode
   if (cachedSettings.autoPreventDuplicates && (changeInfo.url || changeInfo.status === 'complete')) {
@@ -249,11 +371,23 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
         const query = cachedSettings.scope === 'all' ? {} : { windowId: tab.windowId };
         const scopeTabs = await chrome.tabs.query(query);
         const normTarget = self.TabPulseDedup.normalizeUrl(tab.url, cachedSettings);
-        const existing = scopeTabs.find(t =>
-          t.id !== tab.id &&
-          t.url &&
-          self.TabPulseDedup.normalizeUrl(t.url, cachedSettings) === normTarget
-        );
+        const existing = scopeTabs.find(t => {
+          if (t.id === tab.id || !t.url) return false;
+          // Stay consistent with findDuplicateClusters: ignore pinned tabs if ignorePinned is ON
+          if (cachedSettings.ignorePinned && t.pinned) return false;
+          if (self.TabPulseDedup.normalizeUrl(t.url, cachedSettings) === normTarget) return true;
+          if (cachedSettings.includeTitleMatch && tab.title && t.title) {
+            try {
+              const u1 = new URL(tab.url);
+              const u2 = new URL(t.url);
+              const h1 = u1.host.replace(/^www\./, '').toLowerCase();
+              const h2 = u2.host.replace(/^www\./, '').toLowerCase();
+              return h1 === h2 && tab.title.trim().toLowerCase() === t.title.trim().toLowerCase();
+            } catch (_) {}
+          }
+          return false;
+        });
+
         if (existing) {
           if (tab.active) {
             await chrome.tabs.update(existing.id, { active: true });
@@ -261,7 +395,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
               await chrome.windows.update(existing.windowId, { focused: true });
             }
           }
-          await chrome.tabs.remove(tab.id);
+          await safeRemoveTabs([tab.id]);
           scheduleBadgeUpdate();
           return;
         }
@@ -272,15 +406,18 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   scheduleAutoOrganize(tab.windowId);
 });
 
-chrome.tabs.onRemoved.addListener(() => {
+chrome.tabs.onRemoved.addListener(async () => {
+  await ensureSettingsLoaded();
   scheduleBadgeUpdate();
 });
 
-chrome.tabs.onCreated.addListener(() => {
+chrome.tabs.onCreated.addListener(async () => {
+  await ensureSettingsLoaded();
   scheduleBadgeUpdate();
 });
 
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
+  await ensureSettingsLoaded();
   scheduleBadgeUpdate();
   if (!cachedSettings.autoMode || !cachedSettings.autoCollapseInactive) return;
 
@@ -299,256 +436,281 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
 
 // Keyboard Shortcuts
 chrome.commands.onCommand.addListener(async (command) => {
-  await loadSettings();
+  await loadSettings(true);
+  const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId();
   if (command === 'organize-tabs') {
     await self.TabPulseOrganizer.organizeTabs({
       scope: cachedSettings.scope,
       strategy: cachedSettings.strategy,
-      settings: cachedSettings
+      settings: cachedSettings,
+      windowId: targetWinId
     });
     scheduleBadgeUpdate();
   } else if (command === 'clean-duplicates') {
-    await cleanDuplicatesInScope(null);
+    await cleanDuplicatesInScope(targetWinId);
     scheduleBadgeUpdate();
   } else if (command === 'sleep-inactive') {
-    await self.TabPulseSleeper.sleepInactiveTabs(null, cachedSettings, 0);
+    await self.TabPulseSleeper.sleepInactiveTabs(targetWinId, cachedSettings, 0);
   }
 });
 
-// Message Router for Popup / Side Panel UI
+// Message Router for Popup / Side Panel UI (wrapped in try/catch so sendResponse is ALWAYS called)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
-    await loadSettings();
+    try {
+      await loadSettings(true);
 
-    switch (msg.type) {
-      case 'GET_STATE': {
-        const winId = msg.windowId || (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id;
-        const tabs = await chrome.tabs.query(cachedSettings.scope === 'all' ? {} : { windowId: winId });
-        const allTabs = await chrome.tabs.query({});
-        const allWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
-        const groups = await chrome.tabGroups.query(cachedSettings.scope === 'all' ? {} : { windowId: winId });
-        const allGroups = await chrome.tabGroups.query({});
-        const groupTitleMap = {};
-        for (const g of allGroups) {
-          groupTitleMap[g.id] = { title: g.title || 'Group', color: g.color || 'grey' };
-        }
-
-        const undoData = await chrome.storage.local.get(self.TabPulseOrganizer.UNDO_STORAGE_KEY);
-        const sessions = await self.TabPulseSessions.getSessions();
-        const plan = self.TabPulseClassifier.buildGroupingPlan(tabs, cachedSettings.strategy, cachedSettings);
-        const dedup = self.TabPulseDedup.findDuplicateClusters(tabs, cachedSettings);
-        const ramStats = self.TabPulseSleeper.getRamStats(tabs);
-
-        const searchableTabs = allTabs.map(t => ({
-          id: t.id,
-          windowId: t.windowId,
-          title: t.title || t.url || 'Untitled',
-          url: t.url || '',
-          favIconUrl: t.favIconUrl || '',
-          discarded: Boolean(t.discarded),
-          audible: Boolean(t.audible),
-          active: Boolean(t.active),
-          groupTitle: t.groupId && t.groupId !== -1 && groupTitleMap[t.groupId] ? groupTitleMap[t.groupId].title : ''
-        }));
-
-        sendResponse({
-          ok: true,
-          settings: cachedSettings,
-          windowId: winId,
-          windowCount: allWindows.length,
-          totalTabsCount: tabs.length,
-          existingGroupsCount: groups.length,
-          hasUndoSnapshot: Boolean(undoData && undoData[self.TabPulseOrganizer.UNDO_STORAGE_KEY]),
-          plan,
-          dedup,
-          ramStats,
-          sessions,
-          searchableTabs
-        });
-        break;
-      }
-
-      case 'UPDATE_SETTINGS': {
-        const updated = await saveSettings(msg.settings || {});
-        let autoCleanedCount = 0;
-        let autoSleptCount = 0;
-        if (updated.autoMode && (msg.triggerAutoOrganize || msg.triggerAutoCleanDups)) {
-          const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] });
-          if (updated.autoPreventDuplicates) {
-            autoCleanedCount = await cleanDuplicatesInScope(win.id);
-          }
-          if (msg.triggerAutoOrganize) {
-            await self.TabPulseOrganizer.organizeTabs({
-              scope: updated.scope,
-              strategy: updated.strategy,
-              settings: updated,
-              windowId: win.id
-            });
-          }
-          await updateDuplicateBadge();
-        }
-        if (msg.triggerAutoSleep && Number(updated.autoSleepMinutes) > 0) {
-          const res = await self.TabPulseSleeper.sleepInactiveTabs(
-            updated.scope === 'all' ? null : msg.windowId,
-            updated,
-            Number(updated.autoSleepMinutes)
+      switch (msg.type) {
+        case 'GET_STATE': {
+          const winId = await getSafeTargetWindowId(msg.windowId);
+          const tabs = await chrome.tabs.query(
+            cachedSettings.scope === 'all' || winId == null ? {} : { windowId: winId }
           );
-          autoSleptCount = res.sleptCount;
-        }
-        sendResponse({ ok: true, settings: updated, autoCleanedCount, autoSleptCount });
-        break;
-      }
+          const allTabs = await chrome.tabs.query({});
+          const allWindows = await chrome.windows.getAll({ windowTypes: ['normal'] });
+          const groups = await chrome.tabGroups.query(
+            cachedSettings.scope === 'all' || winId == null ? {} : { windowId: winId }
+          );
+          const allGroups = await chrome.tabGroups.query({});
+          const groupTitleMap = {};
+          for (const g of allGroups) {
+            groupTitleMap[g.id] = { title: g.title || 'Group', color: g.color || 'grey' };
+          }
 
-      case 'ORGANIZE_NOW': {
-        isOrganizingNow = true;
-        try {
-          const strategy = msg.strategy || cachedSettings.strategy;
-          const result = await self.TabPulseOrganizer.organizeTabs({
-            scope: cachedSettings.scope,
-            strategy,
+          const undoData = await chrome.storage.local.get(self.TabPulseOrganizer.UNDO_STORAGE_KEY);
+          const sessions = await self.TabPulseSessions.getSessions();
+          // Exclude Paused (Focus) tabs from grouping preview while Focus Mode is active
+          const focusGroupIds = new Set();
+          if (cachedSettings.focusModeActive) {
+            for (const g of allGroups) {
+              if ((g.title || '').toLowerCase().includes('paused (focus)')) {
+                focusGroupIds.add(g.id);
+              }
+            }
+          }
+          const tabsForPlan = focusGroupIds.size > 0
+            ? tabs.filter(t => !focusGroupIds.has(t.groupId))
+            : tabs;
+
+          const plan = self.TabPulseClassifier.buildPlanForScope(tabsForPlan, cachedSettings.strategy, cachedSettings);
+          const dedup = self.TabPulseDedup.findDuplicateClusters(tabs, cachedSettings);
+          const ramStats = self.TabPulseSleeper.getRamStats(tabs, cachedSettings);
+
+          const searchableTabs = allTabs.map(t => ({
+            id: t.id,
+            windowId: t.windowId,
+            title: t.title || t.url || 'Untitled',
+            url: t.url || '',
+            favIconUrl: t.favIconUrl || '',
+            discarded: Boolean(t.discarded),
+            audible: Boolean(t.audible),
+            active: Boolean(t.active),
+            groupTitle: t.groupId && t.groupId !== -1 && groupTitleMap[t.groupId] ? groupTitleMap[t.groupId].title : ''
+          }));
+
+          sendResponse({
+            ok: true,
             settings: cachedSettings,
-            windowId: msg.windowId
+            windowId: winId,
+            windowCount: allWindows.length,
+            totalTabsCount: tabs.length,
+            existingGroupsCount: groups.length,
+            hasUndoSnapshot: Boolean(undoData && undoData[self.TabPulseOrganizer.UNDO_STORAGE_KEY]),
+            plan,
+            dedup,
+            ramStats,
+            sessions,
+            searchableTabs
           });
-          await updateDuplicateBadge();
-          sendResponse({ ok: true, result });
-        } finally {
-          isOrganizingNow = false;
+          break;
         }
-        break;
-      }
 
-      case 'ORGANIZE_SINGLE_GROUP': {
-        if (Array.isArray(msg.tabIds) && msg.tabIds.length > 0) {
-          await self.TabPulseOrganizer.saveUndoSnapshot(msg.windowId);
-          const groupId = await chrome.tabs.group({
-            createProperties: msg.windowId ? { windowId: msg.windowId } : undefined,
-            tabIds: msg.tabIds
-          });
-          await chrome.tabGroups.update(groupId, {
-            title: msg.title || 'Group',
-            color: msg.color || 'blue'
-          });
+        case 'UPDATE_SETTINGS': {
+          const updated = await saveSettings(msg.settings || {});
+          let autoCleanedCount = 0;
+          let autoSleptCount = 0;
+          const targetWinId = updated.scope === 'all' ? null : await getSafeTargetWindowId(msg.windowId);
+
+          if (updated.autoMode && (msg.triggerAutoOrganize || msg.triggerAutoCleanDups)) {
+            if (updated.autoPreventDuplicates) {
+              autoCleanedCount = await cleanDuplicatesInScope(targetWinId);
+            }
+            if (msg.triggerAutoOrganize) {
+              await self.TabPulseOrganizer.organizeTabs({
+                scope: updated.scope,
+                strategy: updated.strategy,
+                settings: updated,
+                windowId: targetWinId
+              });
+            }
+            await updateDuplicateBadge();
+          }
+          if (msg.triggerAutoSleep && Number(updated.autoSleepMinutes) > 0) {
+            const res = await self.TabPulseSleeper.sleepInactiveTabs(
+              targetWinId,
+              updated,
+              Number(updated.autoSleepMinutes)
+            );
+            autoSleptCount = res.sleptCount;
+          }
+          sendResponse({ ok: true, settings: updated, autoCleanedCount, autoSleptCount });
+          break;
         }
-        sendResponse({ ok: true });
-        break;
-      }
 
-      case 'CLEAN_DUPLICATES': {
-        const tabIdsToClose = msg.tabIds || [];
-        if (tabIdsToClose.length > 0) {
-          await chrome.tabs.remove(tabIdsToClose);
+        case 'ORGANIZE_NOW': {
+          const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId(msg.windowId);
+          if (targetWinId != null) organizingWindows.add(targetWinId);
+          try {
+            const strategy = msg.strategy || cachedSettings.strategy;
+            const result = await self.TabPulseOrganizer.organizeTabs({
+              scope: cachedSettings.scope,
+              strategy,
+              settings: cachedSettings,
+              windowId: targetWinId
+            });
+            await updateDuplicateBadge();
+            sendResponse({ ok: true, result });
+          } finally {
+            if (targetWinId != null) organizingWindows.delete(targetWinId);
+          }
+          break;
         }
-        await updateDuplicateBadge();
-        sendResponse({ ok: true, closedCount: tabIdsToClose.length });
-        break;
-      }
 
-      case 'SLEEP_INACTIVE': {
-        const res = await self.TabPulseSleeper.sleepInactiveTabs(
-          cachedSettings.scope === 'all' ? null : msg.windowId,
-          cachedSettings,
-          Number(msg.minIdleMinutes) || 0
-        );
-        sendResponse({ ok: true, result: res });
-        break;
-      }
-
-      case 'ACTIVATE_FOCUS_MODE': {
-        const nextActive = msg.forceState !== undefined
-          ? Boolean(msg.forceState)
-          : !cachedSettings.focusModeActive;
-
-        await saveSettings({ focusModeActive: nextActive });
-        let res;
-        if (nextActive) {
-          res = await self.TabPulseSleeper.activateFocusMode(
-            cachedSettings.scope === 'all' ? null : msg.windowId,
+        case 'ORGANIZE_SINGLE_GROUP': {
+          const res = await self.TabPulseOrganizer.organizeSingleGroup(
+            msg.tabIds || [],
+            msg.title || 'Group',
+            msg.color || 'blue',
             cachedSettings
           );
-        } else {
-          res = await self.TabPulseSleeper.deactivateFocusMode(
-            cachedSettings.scope === 'all' ? null : msg.windowId
+          await updateDuplicateBadge();
+          sendResponse({ ok: true, result: res });
+          break;
+        }
+
+        case 'CLEAN_DUPLICATES': {
+          const closedCount = await safeRemoveTabs(msg.tabIds || []);
+          await updateDuplicateBadge();
+          sendResponse({ ok: true, closedCount });
+          break;
+        }
+
+        case 'SLEEP_INACTIVE': {
+          const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId(msg.windowId);
+          const res = await self.TabPulseSleeper.sleepInactiveTabs(
+            targetWinId,
+            cachedSettings,
+            Number(msg.minIdleMinutes) || 0
           );
+          sendResponse({ ok: true, result: res });
+          break;
         }
-        await updateDuplicateBadge();
-        sendResponse({ ok: true, focusModeActive: nextActive, result: res });
-        break;
-      }
 
-      case 'SAVE_WORKSPACE': {
-        const res = await self.TabPulseSessions.saveSession(
-          msg.name,
-          msg.windowId,
-          Boolean(msg.closeAfterSave)
-        );
-        sendResponse(res);
-        break;
-      }
+        case 'ACTIVATE_FOCUS_MODE': {
+          const nextActive = msg.forceState !== undefined
+            ? Boolean(msg.forceState)
+            : !cachedSettings.focusModeActive;
 
-      case 'RESTORE_WORKSPACE': {
-        const res = await self.TabPulseSessions.restoreSession(
-          msg.sessionId,
-          msg.inNewWindow !== false
-        );
-        sendResponse(res);
-        break;
-      }
+          await saveSettings({ focusModeActive: nextActive });
+          const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId(msg.windowId);
+          let res;
+          if (nextActive) {
+            res = await self.TabPulseSleeper.activateFocusMode(targetWinId, cachedSettings);
+          } else {
+            res = await self.TabPulseSleeper.deactivateFocusMode(targetWinId);
+          }
+          await updateDuplicateBadge();
+          sendResponse({ ok: true, focusModeActive: nextActive, result: res });
+          break;
+        }
 
-      case 'DELETE_WORKSPACE': {
-        const res = await self.TabPulseSessions.deleteSession(msg.sessionId);
-        sendResponse(res);
-        break;
-      }
+        case 'SAVE_WORKSPACE': {
+          const targetWinId = await getSafeTargetWindowId(msg.windowId);
+          const res = await self.TabPulseSessions.saveSession(
+            msg.name,
+            targetWinId,
+            Boolean(msg.closeAfterSave)
+          );
+          sendResponse(res);
+          break;
+        }
 
-      case 'JUMP_TO_TAB': {
-        if (msg.tabId) {
+        case 'RESTORE_WORKSPACE': {
+          isRestoringWorkspace = true;
           try {
-            await chrome.tabs.update(msg.tabId, { active: true });
-            if (msg.windowId) {
-              await chrome.windows.update(msg.windowId, { focused: true });
+            const res = await self.TabPulseSessions.restoreSession(
+              msg.sessionId,
+              msg.inNewWindow !== false
+            );
+            // Suppress Auto Mode for the restored window while its tabs finish loading
+            if (res && res.ok && res.windowId != null) {
+              suppressedAutoWindows.set(res.windowId, Date.now() + WORKSPACE_RESTORE_SUPPRESS_MS);
             }
-          } catch (_) {}
+            sendResponse(res);
+          } finally {
+            isRestoringWorkspace = false;
+          }
+          break;
         }
-        sendResponse({ ok: true });
-        break;
-      }
 
-      case 'CLOSE_TAB': {
-        if (msg.tabId) {
-          try {
-            await chrome.tabs.remove(msg.tabId);
-          } catch (_) {}
+        case 'DELETE_WORKSPACE': {
+          const res = await self.TabPulseSessions.deleteSession(msg.sessionId);
+          sendResponse(res);
+          break;
         }
-        await updateDuplicateBadge();
-        sendResponse({ ok: true });
-        break;
-      }
 
-      case 'COLLAPSE_ALL': {
-        const res = await self.TabPulseOrganizer.setAllGroupsCollapsed(
-          Boolean(msg.collapsed),
-          cachedSettings.scope === 'all' ? null : msg.windowId
-        );
-        sendResponse({ ok: true, result: res });
-        break;
-      }
+        case 'JUMP_TO_TAB': {
+          if (msg.tabId) {
+            try {
+              await chrome.tabs.update(msg.tabId, { active: true });
+              if (msg.windowId) {
+                await chrome.windows.update(msg.windowId, { focused: true });
+              }
+            } catch (_) {}
+          }
+          sendResponse({ ok: true });
+          break;
+        }
 
-      case 'UNGROUP_ALL': {
-        const res = await self.TabPulseOrganizer.ungroupAllTabs(
-          cachedSettings.scope === 'all' ? null : msg.windowId
-        );
-        sendResponse({ ok: true, result: res });
-        break;
-      }
+        case 'CLOSE_TAB': {
+          if (msg.tabId) {
+            await safeRemoveTabs([msg.tabId]);
+          }
+          await updateDuplicateBadge();
+          sendResponse({ ok: true });
+          break;
+        }
 
-      case 'UNDO_LAST': {
-        const res = await self.TabPulseOrganizer.restoreUndoSnapshot();
-        sendResponse({ ok: true, result: res });
-        break;
-      }
+        case 'COLLAPSE_ALL': {
+          const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId(msg.windowId);
+          const res = await self.TabPulseOrganizer.setAllGroupsCollapsed(
+            Boolean(msg.collapsed),
+            targetWinId
+          );
+          sendResponse({ ok: true, result: res });
+          break;
+        }
 
-      default:
-        sendResponse({ ok: false, error: 'Unknown message type' });
+        case 'UNGROUP_ALL': {
+          const targetWinId = cachedSettings.scope === 'all' ? null : await getSafeTargetWindowId(msg.windowId);
+          const res = await self.TabPulseOrganizer.ungroupAllTabs(targetWinId);
+          sendResponse({ ok: true, result: res });
+          break;
+        }
+
+        case 'UNDO_LAST': {
+          const res = await self.TabPulseOrganizer.restoreUndoSnapshot();
+          await updateDuplicateBadge();
+          sendResponse({ ok: true, result: res });
+          break;
+        }
+
+        default:
+          sendResponse({ ok: false, error: 'Unknown message type' });
+      }
+    } catch (err) {
+      console.warn('TabPulse: Message handler error for', msg && msg.type, err);
+      sendResponse({ ok: false, error: err && err.message ? err.message : 'Internal error' });
     }
   })();
   return true;

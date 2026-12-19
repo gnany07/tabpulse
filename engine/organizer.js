@@ -4,7 +4,7 @@
   const UNDO_STORAGE_KEY = 'tabpulse_undo_snapshot';
 
   /**
-   * Captures current tab layout (index, groupId, group title/color) before organizing
+   * Captures current tab layout (index, groupId, group title/color/collapsed) before organizing
    * so the user can 1-click Undo.
    */
   async function saveUndoSnapshot(windowId) {
@@ -14,7 +14,7 @@
       const groups = await chrome.tabGroups.query(windowId ? { windowId } : {});
       const groupMeta = {};
       for (const g of groups) {
-        groupMeta[g.id] = { title: g.title || '', color: g.color || 'grey', collapsed: g.collapsed };
+        groupMeta[g.id] = { title: g.title || '', color: g.color || 'grey', collapsed: Boolean(g.collapsed) };
       }
 
       const snapshot = {
@@ -24,6 +24,7 @@
           id: t.id,
           windowId: t.windowId,
           index: t.index,
+          pinned: Boolean(t.pinned),
           groupId: t.groupId,
           groupInfo: t.groupId && t.groupId !== -1 ? groupMeta[t.groupId] : null
         }))
@@ -39,6 +40,10 @@
 
   /**
    * Restores the most recent pre-organization tab layout.
+   * Restores per-window in exact Chrome-safe order:
+   * 1. Ungroup existing snapshot tabs in the window
+   * 2. Move tabs back to original index positions
+   * 3. Re-create original tab groups & metadata (so tabs.move never breaks group membership!)
    */
   async function restoreUndoSnapshot() {
     const data = await chrome.storage.local.get(UNDO_STORAGE_KEY);
@@ -48,58 +53,107 @@
     }
 
     const existingTabs = await chrome.tabs.query({});
-    const existingIds = new Set(existingTabs.map(t => t.id));
+    const existingById = new Map(existingTabs.map(t => [t.id, t]));
 
-    // 1. Ungroup all tabs that were originally ungrouped
-    const toUngroup = snapshot.tabs
-      .filter(t => existingIds.has(t.id) && (!t.groupId || t.groupId === -1))
-      .map(t => t.id);
-
-    if (toUngroup.length > 0) {
-      try {
-        await chrome.tabs.ungroup(toUngroup);
-      } catch (_) {}
-    }
-
-    // 2. Re-create original groups for tabs that were grouped
-    const byOldGroup = new Map();
+    // Partition surviving snapshot tabs by windowId
+    const byWindow = new Map();
     for (const t of snapshot.tabs) {
-      if (existingIds.has(t.id) && t.groupId && t.groupId !== -1 && t.groupInfo) {
-        const key = `${t.windowId}:${t.groupId}`;
-        if (!byOldGroup.has(key)) {
-          byOldGroup.set(key, { windowId: t.windowId, info: t.groupInfo, tabIds: [] });
-        }
-        byOldGroup.get(key).tabIds.push(t.id);
+      const liveTab = existingById.get(t.id);
+      if (!liveTab) continue;
+      if (!byWindow.has(t.windowId)) byWindow.set(t.windowId, []);
+      byWindow.get(t.windowId).push({ snap: t, live: liveTab });
+    }
+
+    let restoredCount = 0;
+
+    for (const [winId, items] of byWindow.entries()) {
+      // 1. Ungroup all currently-grouped tabs from the snapshot in this window first
+      const currentlyGrouped = items
+        .filter(({ live }) => live.groupId && live.groupId !== -1 && !live.pinned)
+        .map(({ snap }) => snap.id);
+
+      if (currentlyGrouped.length > 0) {
+        try {
+          await chrome.tabs.ungroup(currentlyGrouped);
+        } catch (_) {}
       }
-    }
 
-    for (const grp of byOldGroup.values()) {
-      try {
-        const newGroupId = await chrome.tabs.group({
-          createProperties: { windowId: grp.windowId },
-          tabIds: grp.tabIds
-        });
-        await chrome.tabGroups.update(newGroupId, {
-          title: grp.info.title,
-          color: grp.info.color,
-          collapsed: Boolean(grp.info.collapsed)
-        });
-      } catch (_) {}
-    }
+      // 2. Restore original tab index order within this window BEFORE re-creating groups
+      const sortedByIndex = [...items].sort((a, b) => a.snap.index - b.snap.index);
+      for (const { snap, live } of sortedByIndex) {
+        try {
+          await chrome.tabs.move(snap.id, {
+            windowId: live.windowId === winId ? undefined : winId,
+            index: snap.index
+          });
+        } catch (_) {}
+      }
 
-    // 3. Restore original tab ordering
-    const sortedByIndex = [...snapshot.tabs]
-      .filter(t => existingIds.has(t.id))
-      .sort((a, b) => a.index - b.index);
+      // 3. Re-create original tab groups now that tabs are back in their contiguous slots
+      const byOldGroup = new Map();
+      for (const { snap, live } of sortedByIndex) {
+        if (live.pinned) continue;
+        if (snap.groupId && snap.groupId !== -1 && snap.groupInfo) {
+          if (!byOldGroup.has(snap.groupId)) {
+            byOldGroup.set(snap.groupId, { info: snap.groupInfo, tabIds: [] });
+          }
+          byOldGroup.get(snap.groupId).tabIds.push(snap.id);
+        }
+      }
 
-    for (const t of sortedByIndex) {
-      try {
-        await chrome.tabs.move(t.id, { index: t.index });
-      } catch (_) {}
+      const activeWinTabs = await chrome.tabs.query({ windowId: winId, active: true });
+      const activeIds = new Set(activeWinTabs.map(t => t.id));
+
+      for (const grp of byOldGroup.values()) {
+        if (grp.tabIds.length === 0) continue;
+        try {
+          const newGroupId = await chrome.tabs.group({
+            createProperties: { windowId: winId },
+            tabIds: grp.tabIds
+          });
+          const containsActive = grp.tabIds.some(id => activeIds.has(id));
+          await chrome.tabGroups.update(newGroupId, {
+            title: grp.info.title,
+            color: grp.info.color,
+            collapsed: Boolean(grp.info.collapsed) && !containsActive
+          });
+        } catch (_) {}
+      }
+
+      restoredCount += sortedByIndex.length;
     }
 
     await chrome.storage.local.remove(UNDO_STORAGE_KEY);
-    return { restored: true, count: sortedByIndex.length };
+    return { restored: true, count: restoredCount };
+  }
+
+  /**
+   * Reorders tabs inside a Chrome tab group to match orderedTabIds.
+   * Needed because chrome.tabs.group({ tabIds }) preserves existing tab-strip index order.
+   */
+  async function reorderGroupTabs(windowId, groupId, orderedTabIds) {
+    if (!Array.isArray(orderedTabIds) || orderedTabIds.length < 2) return;
+    try {
+      const groupTabs = await chrome.tabs.query({ windowId, groupId });
+      if (groupTabs.length < 2) return;
+      const startIndex = Math.min(...groupTabs.map(t => t.index));
+      const groupTabSet = new Set(groupTabs.map(t => t.id));
+      const validOrdered = orderedTabIds.filter(id => groupTabSet.has(id));
+
+      for (let i = 0; i < validOrdered.length; i++) {
+        await chrome.tabs.move(validOrdered[i], { index: startIndex + i });
+      }
+    } catch (_) {}
+  }
+
+  /**
+   * Finds a live existing group in windowId matching title (case-insensitive).
+   */
+  async function findLiveGroupByTitle(windowId, title) {
+    const target = (title || '').trim().toLowerCase();
+    if (!target) return null;
+    const liveGroups = await chrome.tabGroups.query({ windowId });
+    return liveGroups.find(g => (g.title || '').trim().toLowerCase() === target) || null;
   }
 
   /**
@@ -110,60 +164,89 @@
       await saveUndoSnapshot(windowId);
     }
 
-    const tabs = await chrome.tabs.query({ windowId });
+    const allTabs = await chrome.tabs.query({ windowId });
     const existingGroups = await chrome.tabGroups.query({ windowId });
 
-    // Build map of existing groups by title so we can reuse matching group IDs smoothly
-    const existingGroupByTitle = new Map();
-    for (const g of existingGroups) {
-      if (g.title) {
-        existingGroupByTitle.set(g.title.trim().toLowerCase(), g);
+    // Protect "🎯 Paused (Focus)" tabs when Focus Mode is active so organizing never undoes Focus Mode
+    const focusGroupIds = new Set();
+    if (settings.focusModeActive) {
+      for (const g of existingGroups) {
+        if ((g.title || '').toLowerCase().includes('paused (focus)')) {
+          focusGroupIds.add(g.id);
+        }
       }
     }
 
-    const plan = globalScope.TabPulseClassifier.buildGroupingPlan(tabs, strategy, settings);
+    const tabsForPlan = focusGroupIds.size > 0
+      ? allTabs.filter(t => !focusGroupIds.has(t.groupId))
+      : allTabs;
+
+    const plan = globalScope.TabPulseClassifier.buildGroupingPlan(tabsForPlan, strategy, settings);
 
     let groupsCreatedOrUpdated = 0;
 
     for (const grp of plan.groups) {
-      if (!grp.tabIds || grp.tabIds.length === 0) continue;
+      // Chrome natively rejects pinning + grouping simultaneously
+      const groupableTabs = (grp.tabs || []).filter(t => !t.pinned);
+      const groupableIds = groupableTabs.map(t => t.id);
+      if (groupableIds.length === 0) continue;
 
       try {
-        const existing = existingGroupByTitle.get(grp.title.trim().toLowerCase());
+        // Always query live groups so we never reuse a group ID auto-deleted by Chrome in an earlier iteration
+        const existing = await findLiveGroupByTitle(windowId, grp.title);
         let groupId;
 
         if (existing) {
-          groupId = await chrome.tabs.group({
-            groupId: existing.id,
-            tabIds: grp.tabIds
-          });
+          try {
+            groupId = await chrome.tabs.group({
+              groupId: existing.id,
+              tabIds: groupableIds
+            });
+          } catch (_) {
+            // Fallback: if existing group vanished mid-call, create a new group
+            groupId = await chrome.tabs.group({
+              createProperties: { windowId },
+              tabIds: groupableIds
+            });
+          }
         } else {
           groupId = await chrome.tabs.group({
             createProperties: { windowId },
-            tabIds: grp.tabIds
+            tabIds: groupableIds
           });
         }
 
-        // Determine if group should be collapsed (if autoCollapseInactive is on and no active tab inside)
-        const hasActiveTab = grp.tabs.some(t => t.active);
-        const shouldCollapse = settings.autoCollapseInactive === true && !hasActiveTab;
+        // Actually reorder tabs alphabetically inside the group when sortWithinGroups is enabled
+        if (settings.sortWithinGroups !== false && groupableIds.length > 1) {
+          await reorderGroupTabs(windowId, groupId, groupableIds);
+        }
 
-        await chrome.tabGroups.update(groupId, {
+        const hasActiveTab = groupableTabs.some(t => t.active);
+        const updateProps = {
           title: grp.title,
-          color: grp.color,
-          collapsed: shouldCollapse
-        });
+          color: grp.color
+        };
 
+        // Respect autoCollapseInactive when ON, and preserve manually collapsed groups when OFF
+        if (settings.autoCollapseInactive === true) {
+          updateProps.collapsed = !hasActiveTab;
+        } else if (existing && existing.collapsed && !hasActiveTab) {
+          updateProps.collapsed = true;
+        } else if (hasActiveTab) {
+          updateProps.collapsed = false;
+        }
+
+        await chrome.tabGroups.update(groupId, updateProps);
         groupsCreatedOrUpdated++;
       } catch (err) {
         console.warn('TabPulse: Error applying group', grp.title, err);
       }
     }
 
-    // Ungroup singletons that don't belong to any planned group (if cleanUngroupedSingletons is enabled)
+    // Ungroup singletons that don't belong to any planned group (if enabled)
     if (settings.ungroupSingletons !== false && plan.ungroupedTabs.length > 0) {
       const groupedSingletonIds = plan.ungroupedTabs
-        .filter(t => t.groupId && t.groupId !== -1)
+        .filter(t => !t.pinned && t.groupId && t.groupId !== -1 && !focusGroupIds.has(t.groupId))
         .map(t => t.id);
 
       if (groupedSingletonIds.length > 0) {
@@ -177,8 +260,75 @@
       windowId,
       groupsCount: groupsCreatedOrUpdated,
       groupedTabCount: plan.groupedTabCount,
-      totalTabs: tabs.length
+      totalTabs: allTabs.length
     };
+  }
+
+  /**
+   * Groups a specific set of tabs safely within their own respective Chrome windows
+   * (never yanking tabs across windows!).
+   */
+  async function organizeSingleGroup(tabIds, title, color, settings = {}) {
+    if (!Array.isArray(tabIds) || tabIds.length === 0) return { groupedCount: 0 };
+
+    const allTabs = await chrome.tabs.query({});
+    const tabById = new Map(allTabs.map(t => [t.id, t]));
+    const byWindow = new Map();
+
+    for (const id of tabIds) {
+      const t = tabById.get(id);
+      if (!t || t.pinned) continue;
+      if (!byWindow.has(t.windowId)) byWindow.set(t.windowId, []);
+      byWindow.get(t.windowId).push(t);
+    }
+
+    if (byWindow.size === 0) return { groupedCount: 0 };
+
+    await saveUndoSnapshot(byWindow.size === 1 ? Array.from(byWindow.keys())[0] : null);
+
+    let groupedCount = 0;
+    for (const [winId, winTabs] of byWindow.entries()) {
+      const ordered = settings.sortWithinGroups !== false
+        ? [...winTabs].sort((a, b) => (a.url || '').localeCompare(b.url || ''))
+        : winTabs;
+      const ids = ordered.map(t => t.id);
+
+      try {
+        const existing = await findLiveGroupByTitle(winId, title);
+        let groupId;
+        if (existing) {
+          try {
+            groupId = await chrome.tabs.group({ groupId: existing.id, tabIds: ids });
+          } catch (_) {
+            groupId = await chrome.tabs.group({ createProperties: { windowId: winId }, tabIds: ids });
+          }
+        } else {
+          groupId = await chrome.tabs.group({ createProperties: { windowId: winId }, tabIds: ids });
+        }
+
+        if (settings.sortWithinGroups !== false && ids.length > 1) {
+          await reorderGroupTabs(winId, groupId, ids);
+        }
+
+        const hasActiveTab = ordered.some(t => t.active);
+        const updateProps = {
+          title: title || 'Group',
+          color: color || 'blue'
+        };
+        if (settings.autoCollapseInactive === true) {
+          updateProps.collapsed = !hasActiveTab;
+        } else if (existing && existing.collapsed && !hasActiveTab) {
+          updateProps.collapsed = true;
+        }
+
+        await chrome.tabGroups.update(groupId, updateProps);
+        groupedCount += ids.length;
+      } catch (err) {
+        console.warn('TabPulse: Error organizing single group', title, err);
+      }
+    }
+
+    return { groupedCount };
   }
 
   /**
@@ -236,7 +386,7 @@
     await saveUndoSnapshot(windowId);
     const tabs = await chrome.tabs.query(windowId ? { windowId } : {});
     const groupedTabIds = tabs
-      .filter(t => t.groupId && t.groupId !== -1)
+      .filter(t => t.groupId && t.groupId !== -1 && !t.pinned)
       .map(t => t.id);
 
     if (groupedTabIds.length > 0) {
@@ -250,6 +400,7 @@
     saveUndoSnapshot,
     restoreUndoSnapshot,
     applyGroupingPlanToWindow,
+    organizeSingleGroup,
     organizeTabs,
     setAllGroupsCollapsed,
     ungroupAllTabs

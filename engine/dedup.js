@@ -11,11 +11,14 @@
   function isOrganizableUrl(url) {
     if (!url || typeof url !== 'string') return false;
     if (
-      url.startsWith('chrome://newtab') ||
-      url.startsWith('chrome://extensions') ||
-      url.startsWith('edge://newtab') ||
-      url.startsWith('about:blank') ||
-      url.startsWith('chrome-extension://')
+      url.startsWith('chrome://') ||
+      url.startsWith('edge://') ||
+      url.startsWith('brave://') ||
+      url.startsWith('devtools://') ||
+      url.startsWith('view-source:') ||
+      url.startsWith('about:') ||
+      url.startsWith('chrome-extension://') ||
+      url.startsWith('moz-extension://')
     ) {
       return false;
     }
@@ -27,6 +30,7 @@
    * - smartNormalize (default true): strips utm_*, fbclid, gclid, www., trailing slash
    * - ignoreHash (default true): strips #anchor fragments
    * - ignoreQuery (default false): strips entire query string
+   * Preserves non-default port numbers (e.g., localhost:3000 != localhost:8080).
    */
   function normalizeUrl(rawUrl, options = {}) {
     if (!rawUrl) return '';
@@ -40,10 +44,11 @@
         return rawUrl.trim();
       }
 
-      let host = parsed.hostname.toLowerCase();
-      if (smartNormalize && host.startsWith('www.')) {
-        host = host.slice(4);
+      let hostname = parsed.hostname.toLowerCase();
+      if (smartNormalize && hostname.startsWith('www.')) {
+        hostname = hostname.slice(4);
       }
+      const hostWithPort = parsed.port ? `${hostname}:${parsed.port}` : hostname;
 
       let pathname = parsed.pathname || '/';
       if (smartNormalize && pathname.length > 1 && pathname.endsWith('/')) {
@@ -54,11 +59,11 @@
       if (!ignoreQuery) {
         if (smartNormalize) {
           const cleanParams = new URLSearchParams();
-          const sortedKeys = Array.from(parsed.searchParams.keys()).sort();
-          for (const key of sortedKeys) {
+          const uniqueSortedKeys = Array.from(new Set(parsed.searchParams.keys())).sort();
+          for (const key of uniqueSortedKeys) {
             const lowerKey = key.toLowerCase();
             if (!TRACKING_PARAMS.has(lowerKey) && !lowerKey.startsWith('utm_')) {
-              const values = parsed.searchParams.getAll(key);
+              const values = parsed.searchParams.getAll(key).slice().sort();
               for (const val of values) {
                 cleanParams.append(key, val);
               }
@@ -72,7 +77,7 @@
       }
 
       const hash = ignoreHash ? '' : parsed.hash;
-      return `${host}${pathname}${search}${hash}`;
+      return `${hostWithPort}${pathname}${search}${hash}`;
     } catch (e) {
       return rawUrl.trim();
     }
@@ -80,74 +85,111 @@
 
   /**
    * Finds all duplicate tab clusters across a list of Chrome tabs.
-   * Returns:
-   * {
-   *   clusters: [
-   *     {
-   *       key,
-   *       displayUrl,
-   *       title,
-   *       favIconUrl,
-   *       tabs: [tab1, tab2, ...],
-   *       keepTabId,
-   *       closeTabIds: [...]
-   *     }
-   *   ],
-   *   totalDuplicateTabsToClose: number,
-   *   allCloseTabIds: number[]
-   * }
+   * When includeTitleMatch is enabled, tabs matching EITHER normalized URL OR same host:port + title
+   * are merged into clusters via Union-Find so URL duplicates are never lost.
    */
   function findDuplicateClusters(tabs, options = {}) {
-    const keepPolicy = options.keepPolicy || 'newest'; // 'newest' | 'oldest' | 'active'
+    const keepPolicy = options.keepPolicy || 'newest'; // 'newest' | 'oldest'
     const includeTitleMatch = options.includeTitleMatch === true;
-    const byKey = new Map();
+    const eligible = [];
 
     for (const tab of tabs) {
       if (!tab || !tab.url) continue;
-      // Skip empty new tabs
-      if (tab.url.startsWith('chrome://newtab') || tab.url === 'about:blank') continue;
+      // Skip empty new tabs & blank pages
+      if (
+        tab.url.startsWith('chrome://newtab') ||
+        tab.url.startsWith('chrome://new-tab-page') ||
+        tab.url.startsWith('edge://newtab') ||
+        tab.url === 'about:blank'
+      ) {
+        continue;
+      }
       if (options.ignorePinned && tab.pinned) continue;
 
       const normUrl = normalizeUrl(tab.url, options);
       if (!normUrl) continue;
 
-      let key = `url:${normUrl}`;
-      if (includeTitleMatch && tab.title) {
+      let titleKey = null;
+      if (includeTitleMatch && tab.title && tab.title.trim()) {
         try {
-          const host = new URL(tab.url).hostname.replace(/^www\./, '').toLowerCase();
-          key = `title:${host}::${tab.title.trim().toLowerCase()}`;
+          const parsed = new URL(tab.url);
+          const hostname = parsed.hostname.replace(/^www\./, '').toLowerCase();
+          const hostWithPort = parsed.port ? `${hostname}:${parsed.port}` : hostname;
+          titleKey = `title:${hostWithPort}::${tab.title.trim().toLowerCase()}`;
         } catch (_) {}
       }
 
-      if (!byKey.has(key)) {
-        byKey.set(key, []);
+      eligible.push({ tab, urlKey: `url:${normUrl}`, titleKey });
+    }
+
+    // Union-Find to cluster by normalized URL (and additionally by host:port + title when enabled)
+    const parent = eligible.map((_, idx) => idx);
+    function find(i) {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
       }
-      byKey.get(key).push(tab);
+      return i;
+    }
+    function union(a, b) {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    }
+
+    const firstByKey = new Map();
+    for (let i = 0; i < eligible.length; i++) {
+      const { urlKey, titleKey } = eligible[i];
+      if (firstByKey.has(urlKey)) {
+        union(firstByKey.get(urlKey), i);
+      } else {
+        firstByKey.set(urlKey, i);
+      }
+      if (titleKey) {
+        if (firstByKey.has(titleKey)) {
+          union(firstByKey.get(titleKey), i);
+        } else {
+          firstByKey.set(titleKey, i);
+        }
+      }
+    }
+
+    const grouped = new Map();
+    for (let i = 0; i < eligible.length; i++) {
+      const root = find(i);
+      if (!grouped.has(root)) {
+        grouped.set(root, { key: eligible[root].urlKey, tabs: [] });
+      }
+      grouped.get(root).tabs.push(eligible[i].tab);
     }
 
     const clusters = [];
     const allCloseTabIds = [];
 
-    for (const [key, groupTabs] of byKey.entries()) {
+    for (const { key, tabs: groupTabs } of grouped.values()) {
       if (groupTabs.length < 2) continue;
 
       // Sort tabs to determine which tab to keep
       const sorted = [...groupTabs].sort((a, b) => {
-        // Always prioritize the currently active tab in a window first if one is active
+        // Always prioritize the currently active tab first
         if (a.active && !b.active) return -1;
         if (!a.active && b.active) return 1;
         // Never close pinned tab if unpinned duplicate exists
         if (a.pinned && !b.pinned) return -1;
         if (!a.pinned && b.pinned) return 1;
 
-        const timeA = a.lastAccessed || a.id || 0;
-        const timeB = b.lastAccessed || b.id || 0;
-
         if (keepPolicy === 'oldest') {
           return (a.id || 0) - (b.id || 0);
         }
-        // Default: keep newest / most recently accessed
-        return timeB - timeA;
+
+        // Default: keep newest. Only compare lastAccessed when BOTH tabs have it;
+        // never compare a tab ID against an epoch millisecond timestamp.
+        const hasTimeA = typeof a.lastAccessed === 'number' && a.lastAccessed > 0;
+        const hasTimeB = typeof b.lastAccessed === 'number' && b.lastAccessed > 0;
+        if (hasTimeA && hasTimeB && a.lastAccessed !== b.lastAccessed) {
+          return b.lastAccessed - a.lastAccessed;
+        }
+        return (b.id || 0) - (a.id || 0);
       });
 
       const keepTab = sorted[0];
@@ -159,7 +201,8 @@
       let displayUrl = keepTab.url;
       try {
         const u = new URL(keepTab.url);
-        displayUrl = u.hostname.replace(/^www\./, '') + (u.pathname === '/' ? '' : u.pathname) + u.search;
+        const hostWithPort = u.host.replace(/^www\./, '');
+        displayUrl = hostWithPort + (u.pathname === '/' ? '' : u.pathname) + u.search;
       } catch (_) {}
 
       clusters.push({
