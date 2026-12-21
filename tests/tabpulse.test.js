@@ -127,6 +127,7 @@ function bootDashboardUI(env, { isSidePanel = false } = {}) {
   }
 
   const document = {
+    body: new FakeElement('body'),
     getElementById: (id) => byId.get(id) || new FakeElement('div', { id }),
     querySelectorAll: (sel) => {
       if (sel.startsWith('.')) return byClass.get(sel.slice(1)) || [];
@@ -971,6 +972,7 @@ describe('Suite 8: Dashboard UI Controller & Side Panel (ui/dashboard.js)', () =
     ui = bootDashboardUI(env, { isSidePanel: true });
     await sleep(50);
 
+    assert.equal(ui.document.body.classList.contains('is-full-view'), true);
     assert.equal(ui.byId.get('openSidePanelBtn').classList.contains('hidden'), true);
 
     const searchInput = ui.byId.get('tabSearchInput');

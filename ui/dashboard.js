@@ -102,10 +102,12 @@
     try {
       if (chrome.extension && typeof chrome.extension.getViews === 'function') {
         const popups = chrome.extension.getViews({ type: 'popup' });
-        if (Array.isArray(popups) && popups.includes(window)) return false;
+        if (Array.isArray(popups)) {
+          return !popups.includes(window);
+        }
       }
     } catch (_) {}
-    return typeof window !== 'undefined' && window.innerHeight >= 620;
+    return typeof window !== 'undefined' && (window.innerHeight >= 620 || window.innerWidth >= 440);
   }
 
   function updateDupDrawerToggleLabel() {
@@ -155,9 +157,14 @@
     }, delayMs);
   }
 
-  // Hide "Open in Side Panel" button when already running inside the persistent Side Panel
-  if (isSidePanelView() && openSidePanelBtn) {
-    openSidePanelBtn.classList.add('hidden');
+  // Detect Side Panel / Full Tab view vs Popup and adapt layout & controls
+  if (isSidePanelView()) {
+    if (document.body && document.body.classList) {
+      document.body.classList.add('is-full-view');
+    }
+    if (openSidePanelBtn) {
+      openSidePanelBtn.classList.add('hidden');
+    }
   }
 
   function renderUI() {
