@@ -151,4 +151,4 @@ npm test
 | **Dynamic Code Execution** | 🟢 **PASS (0 Found)** | Zero `eval()`, `new Function()`, or inline script tags. Strict MV3 CSP compliant. |
 | **Data Privacy** | 🟢 **PASS** | 100% local-first (`chrome.storage.local` only). No remote servers or LLMs. |
 | **RAM Safety** | 🟢 **PASS** | Tab Sleeper strictly protects active, pinned, `audible`, `loading`, and `autoDiscardable: false` tabs. |
-| **Automated Test Coverage** | 🟢 **57 / 57 PASS** | 9 test suites in `tests/tabpulse.test.js` covering all engines, MV3 cold starts, Focus Mode, Workspaces & UI. |
+| **Automated Test Coverage** | 🟢 **64 / 64 PASS** | 10 test suites in `tests/tabpulse.test.js` covering all engines, MV3 cold starts, Focus Mode, Workspaces & UI. |

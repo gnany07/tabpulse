@@ -1169,3 +1169,120 @@ describe('Suite 9: Keyboard Shortcuts, Multi-Window Races, Search & Manifest Ass
     assert.equal(D.findDuplicateClusters(tabs, { smartNormalize: true, ignoreHash: true }).totalDuplicateTabsToClose, 1);
   });
 });
+
+
+// ============================================================================
+// SUITE 10: Pre-Release Edge Cases & Full Roundtrips
+// ============================================================================
+describe('Suite 10: Pre-Release Edge Cases & Full Roundtrips', () => {
+  let env, ui;
+
+  beforeEach(async () => {
+    env = new ChromeMockEnv(PROJECT_ROOT);
+    await env.bootServiceWorker({ triggerOnInstalled: true });
+  });
+
+  afterEach(() => {
+    if (ui) ui.cleanup();
+    env.clearSwTimers();
+  });
+
+  it('10.1 Focus Mode: chrome.tabs.discard() changing tab ID still restores original group on deactivate', async () => {
+    const w = env.seedWindow();
+    env.seedTab({ windowId: w.id, url: 'https://github.com/org/repo', active: true });
+    const d1 = env.seedTab({ windowId: w.id, url: 'https://x.com/home', title: 'X' });
+    const d2 = env.seedTab({ windowId: w.id, url: 'https://reddit.com/r/all', title: 'Reddit' });
+    env.seedGroup({ windowId: w.id, title: '💬 Social & Comms', color: 'orange', tabIds: [d1.id, d2.id] });
+
+    // Simulate Chrome assigning a brand new tab ID on discard()
+    const origDiscard = env.swCtx.chrome.tabs.discard;
+    env.swCtx.chrome.tabs.discard = async (tabId) => {
+      const res = await origDiscard(tabId);
+      const live = env.tabs.find(t => t.id === tabId);
+      if (live) {
+        live.id = env.nextTabId++;
+        return { ...live };
+      }
+      return res;
+    };
+
+    await env.sendMessage({ type: 'ACTIVATE_FOCUS_MODE', windowId: w.id });
+    await env.sendMessage({ type: 'ACTIVATE_FOCUS_MODE', windowId: w.id }); // deactivate
+
+    const groups = await env.swCtx.chrome.tabGroups.query({ windowId: w.id });
+    assert.equal(groups.some(g => g.title === '🎯 Paused (Focus)'), false);
+    const restored = groups.find(g => g.title === '💬 Social & Comms');
+    assert.ok(restored, 'Original group should be restored even when chrome.tabs.discard() changed tab IDs');
+  });
+
+  it('10.2 Organizer: minTabsPerGroup (1 vs 3) and ungroupSingletons work as expected', async () => {
+    const w = env.seedWindow();
+    const t1 = env.seedTab({ windowId: w.id, url: 'https://chatgpt.com/1', active: true });
+    const t2 = env.seedTab({ windowId: w.id, url: 'https://claude.ai/2' });
+    const t3 = env.seedTab({ windowId: w.id, url: 'https://stackoverflow.com/1' });
+
+    // With minTabsPerGroup=1, even singleton SO tab gets grouped
+    await env.sendMessage({ type: 'UPDATE_SETTINGS', settings: { minTabsPerGroup: 1 } });
+    await env.sendMessage({ type: 'ORGANIZE_NOW', windowId: w.id, strategy: 'topic' });
+    let groups = await env.swCtx.chrome.tabGroups.query({ windowId: w.id });
+    assert.equal(groups.length, 2);
+
+    // Raising minTabsPerGroup=3 should ungroup all 3 tabs (AI has 2 < 3, Dev has 1 < 3)
+    await env.sendMessage({ type: 'UPDATE_SETTINGS', settings: { minTabsPerGroup: 3, ungroupSingletons: true } });
+    await env.sendMessage({ type: 'ORGANIZE_NOW', windowId: w.id, strategy: 'topic' });
+    groups = await env.swCtx.chrome.tabGroups.query({ windowId: w.id });
+    assert.equal(groups.length, 0);
+  });
+
+  it('10.3 Dedup: ignoreQuery=true collapses URLs differing only in query params', () => {
+    const D = env.swCtx.TabPulseDedup;
+    const tabs = [
+      { id: 1, url: 'https://example.com/item?page=1&sort=asc', title: 'Item' },
+      { id: 2, url: 'https://example.com/item?page=2&sort=desc', title: 'Item' }
+    ];
+    assert.equal(D.findDuplicateClusters(tabs, { ignoreQuery: false }).totalDuplicateTabsToClose, 0);
+    assert.equal(D.findDuplicateClusters(tabs, { ignoreQuery: true }).totalDuplicateTabsToClose, 1);
+  });
+
+  it('10.4 Workspaces: restore in current window (inNewWindow=false) and enforce 25-workspace cap', async () => {
+    const w = env.seedWindow();
+    env.seedTab({ windowId: w.id, url: 'https://chatgpt.com/1', title: 'ChatGPT', active: true });
+
+    let lastRes;
+    for (let i = 0; i < 27; i++) {
+      lastRes = await env.sendMessage({ type: 'SAVE_WORKSPACE', name: `WS ${i}`, windowId: w.id, closeAfterSave: false });
+    }
+    assert.equal(lastRes.sessions.length, 25, 'Should cap saved workspaces at 25');
+
+    const beforeWinCount = env.windows.length;
+    const restoreRes = await env.sendMessage({
+      type: 'RESTORE_WORKSPACE',
+      sessionId: lastRes.session.id,
+      inNewWindow: false
+    });
+    assert.equal(restoreRes.ok, true);
+    assert.equal(env.windows.length, beforeWinCount, 'inNewWindow=false should restore into existing window');
+  });
+
+  it('10.5 Popup mode: clicking a search result closes the popup (unlike persistent Side Panel)', async () => {
+    const w = env.seedWindow();
+    env.seedTab({ windowId: w.id, url: 'https://github.com/org/tabpulse', title: 'TabPulse Repo', active: true });
+
+    ui = bootDashboardUI(env, { isSidePanel: false });
+    await sleep(50);
+
+    const searchInput = ui.byId.get('tabSearchInput');
+    searchInput.value = 'tabpulse';
+    await searchInput.dispatchEvent('input');
+
+    const dropdown = ui.byId.get('searchResultsDropdown');
+    await dropdown.children[0].querySelector('.search-result-main').click();
+    assert.equal(ui.getWindowClosedCount(), 1);
+  });
+
+  it('10.6 Message Router: unknown message type returns { ok: false, error } cleanly', async () => {
+    const res = await env.sendMessage({ type: 'NON_EXISTENT_ACTION' });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /Unknown message type/i);
+  });
+});
