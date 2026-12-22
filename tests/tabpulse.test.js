@@ -689,15 +689,36 @@ describe('Suite 5: Focus Mode (engine/sleeper.js + background.js)', () => {
     assert.equal(env.actionState.icon[16], 'icons/focus16.png');
   });
 
-  it('5.2 Focus Mode: pauses ungrouped News tabs (nytimes.com) while sparing educational AI YouTube videos', async () => {
+  it('5.2 Focus Mode: pauses News, X/Twitter, and YouTube tabs even when titles mention AI/tech, and sleeps playing YouTube videos while sparing Spotify music', async () => {
     const w = env.seedWindow();
     env.seedTab({ windowId: w.id, url: 'https://github.com/org/repo', active: true });
-    env.seedTab({ windowId: w.id, url: 'https://www.nytimes.com/2026/headline', title: 'Breaking News - NYTimes' });
-    const eduYt = env.seedTab({ windowId: w.id, url: 'https://www.youtube.com/watch?v=ai', title: 'LLM Transformer Architecture Explained - YouTube' });
+    const nyt = env.seedTab({ windowId: w.id, url: 'https://www.nytimes.com/2026/headline', title: 'Breaking News - NYTimes' });
+    const xAi = env.seedTab({ windowId: w.id, url: 'https://x.com/karpathy/status/1', title: 'LLM Agents & Coding Tips / X', status: 'loading' });
+    const ytPlaying = env.seedTab({ windowId: w.id, url: 'https://www.youtube.com/watch?v=ai', title: 'LLM Transformer Architecture Explained - YouTube', audible: true });
+    const spotify = env.seedTab({ windowId: w.id, url: 'https://open.spotify.com/playlist/123', title: 'Lo-fi Focus Beats - Spotify', audible: true });
 
     const res = await env.sendMessage({ type: 'ACTIVATE_FOCUS_MODE', windowId: w.id });
-    assert.equal(res.result.groupedDistractions, 1);
-    assert.equal((await env.swCtx.chrome.tabs.get(eduYt.id)).groupId, -1, 'Educational AI YouTube video should not be paused');
+    assert.equal(res.result.groupedDistractions, 3);
+    assert.equal((await env.swCtx.chrome.tabs.get(nyt.id)).discarded, true);
+    assert.equal((await env.swCtx.chrome.tabs.get(xAi.id)).discarded, true, 'Loading X.com AI tweet should be paused & slept');
+    assert.equal((await env.swCtx.chrome.tabs.get(ytPlaying.id)).discarded, true, 'Playing YouTube video should be silenced & slept in Focus Mode');
+    assert.equal((await env.swCtx.chrome.tabs.get(spotify.id)).discarded, false, 'Playing Spotify music should stay audible');
+    assert.equal((await env.swCtx.chrome.tabs.get(spotify.id)).groupId, -1, 'Playing Spotify music should not be tucked into Paused (Focus)');
+  });
+
+  it('5.2b Focus Mode in distraction-only window: opens clean New Tab so Paused group collapses & sleeps all distractions', async () => {
+    const w = env.seedWindow();
+    const xTab = env.seedTab({ windowId: w.id, url: 'https://x.com/home', title: 'Home / X', active: true });
+    const ytTab = env.seedTab({ windowId: w.id, url: 'https://www.youtube.com/watch?v=123', title: 'Video - YouTube' });
+
+    const res = await env.sendMessage({ type: 'ACTIVATE_FOCUS_MODE', windowId: w.id });
+    assert.equal(res.result.groupedDistractions, 2);
+    assert.equal(res.result.collapsedGroups, 1);
+    assert.equal(res.result.sleptTabs, 2);
+    const groups = await env.swCtx.chrome.tabGroups.query({ windowId: w.id });
+    assert.equal(groups.find(g => g.title === '🎯 Paused (Focus)').collapsed, true);
+    assert.equal((await env.swCtx.chrome.tabs.get(xTab.id)).discarded, true);
+    assert.equal((await env.swCtx.chrome.tabs.get(ytTab.id)).discarded, true);
   });
 
   it('5.3 Focus Mode: word-boundary WORK_GROUP_REGEX does NOT falsely expand "Retail Wishlist"', async () => {

@@ -129,7 +129,7 @@ sequenceDiagram
     Note over User,Sleeper: Flow 3: Focus Mode Activate & Snapshot Restore
     User->>SW: Clicks "🎯 Focus" (ON)
     SW->>Sleeper: Save pre-Focus groups -> tabpulse_focus_snapshot
-    Sleeper->>Chrome: Group & sleep Media/Social/Shopping/News (spares AI/Dev YouTube)
+    Sleeper->>Chrome: Group & sleep Media/Social/Shopping/News (protects playing Spotify/music)
     SW->>Chrome: Set purple Focus icon + "FOC" badge (protected from Auto Mode)
     User->>SW: Clicks "🎯 Focus: ON" (OFF)
     SW->>Sleeper: Restore tabs to original pre-Focus groups & remove Paused group

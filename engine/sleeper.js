@@ -8,14 +8,14 @@
   const DISTRACTION_DOMAINS = [
     'x.com', 'twitter.com', 'reddit.com', 'instagram.com', 'facebook.com',
     'tiktok.com', 'threads.net', 'bsky.app', 'pinterest.com', 'tumblr.com',
+    'snapchat.com', 'quora.com', '9gag.com',
     'youtube.com', 'netflix.com', 'hulu.com', 'disneyplus.com', 'max.com',
     'primevideo.com', 'twitch.tv', 'crunchyroll.com', 'vimeo.com',
-    'amazon.com', 'ebay.com', 'walmart.com', 'target.com', 'bestbuy.com',
-    'etsy.com', 'aliexpress.com', 'espn.com', 'news.ycombinator.com', '9gag.com'
+    'hotstar.com', 'jiocinema.com',
+    'amazon.com', 'amazon.in', 'ebay.com', 'walmart.com', 'target.com', 'bestbuy.com',
+    'etsy.com', 'aliexpress.com', 'flipkart.com', 'swiggy.com', 'zomato.com',
+    'espn.com', 'news.ycombinator.com'
   ];
-
-  // Multi-topic domains where an educational/dev/AI page shouldn't be flagged as a distraction
-  const EDUCATIONAL_OVERRIDE_DOMAINS = new Set(['youtube.com', 'reddit.com', 'news.ycombinator.com', 'x.com', 'twitter.com']);
 
   const DISTRACTION_GROUP_KEYWORDS = [
     'media', 'music', 'social', 'comms', 'shopping', 'deals', 'news',
@@ -30,43 +30,56 @@
 
   function isDistractionTab(tab) {
     if (!tab || !tab.url) return false;
+    // Never treat actively playing focus music (Spotify, YT Music, SoundCloud) or live calls as distractions
+    if (tab.audible && isAudioProtectedTab(tab)) return false;
+
     let host = '';
     try {
       host = new URL(tab.url).hostname.toLowerCase().replace(/^www\./, '');
     } catch (_) {}
 
-    let topic = null;
-    if (globalScope.TabPulseClassifier) {
-      topic = globalScope.TabPulseClassifier.scoreTopicGroup(tab);
-      if (topic && ['topic:media', 'topic:social', 'topic:shopping', 'topic:news'].includes(topic.key)) {
-        return true;
-      }
-      // Don't pause educational/work YouTube videos or dev Reddit/HN threads classified as AI/Dev/Docs/Work
-      if (
-        topic &&
-        ['topic:ai', 'topic:dev', 'topic:docs', 'topic:work'].includes(topic.key) &&
-        EDUCATIONAL_OVERRIDE_DOMAINS.has(host)
-      ) {
-        return false;
-      }
-    }
-
+    // 1. Always treat explicit distraction domains as distractions in Focus Mode
+    //    (even if a tweet or YouTube video happens to mention AI/coding keywords)
     if (host) {
       for (const dom of DISTRACTION_DOMAINS) {
         if (host === dom || host.endsWith('.' + dom)) return true;
       }
     }
 
+    // 2. Also treat any tab classified into Media, Social, Shopping, or News as a distraction
+    if (globalScope.TabPulseClassifier) {
+      const topic = globalScope.TabPulseClassifier.scoreTopicGroup(tab);
+      if (topic && ['topic:media', 'topic:social', 'topic:shopping', 'topic:news'].includes(topic.key)) {
+        return true;
+      }
+    }
+
     return false;
   }
 
-  function isSleepEligible(tab, settings = {}) {
+  // Music & call domains stay protected from discard when playing audio even in Focus Mode
+  const AUDIO_PROTECTED_DOMAINS = [
+    'open.spotify.com', 'music.youtube.com', 'soundcloud.com',
+    'meet.google.com', 'zoom.us', 'teams.microsoft.com'
+  ];
+
+  function isAudioProtectedTab(tab) {
+    if (!tab || !tab.url) return false;
+    try {
+      const host = new URL(tab.url).hostname.toLowerCase().replace(/^www\./, '');
+      return AUDIO_PROTECTED_DOMAINS.some(dom => host === dom || host.endsWith('.' + dom));
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function isSleepEligible(tab, settings = {}, { allowLoading = false, allowAudible = false } = {}) {
     if (!tab || !tab.id) return false;
     if (tab.active) return false;
     if (tab.discarded) return false;
-    if (tab.audible) return false; // Never sleep music, videos, or active calls!
+    if (tab.audible && (!allowAudible || isAudioProtectedTab(tab))) return false;
     if (tab.autoDiscardable === false) return false; // Respect browser/user discard protection
-    if (tab.status === 'loading') return false; // Never abort tabs that are still loading
+    if (!allowLoading && tab.status === 'loading') return false; // Never abort tabs that are still loading during idle sleep
     if (settings.ignorePinned !== false && tab.pinned) return false;
     if (!tab.url || tab.url.startsWith('chrome://') || tab.url.startsWith('chrome-extension://') || tab.url.startsWith('about:')) {
       return false;
@@ -179,12 +192,17 @@
         const distractionTabIdSet = new Set(distractionTabs.map(t => t.id));
 
         // If user is currently viewing a distraction tab (e.g. x.com), switch to a non-distraction tab first
+        // (or open a clean New Tab if ALL open tabs in this window are distractions so Chrome can collapse & sleep them!)
         const activeTab = tabs.find(t => t.active);
         if (activeTab && distractionTabIdSet.has(activeTab.id)) {
           const safeWorkTab = tabs.find(t => !distractionTabIdSet.has(t.id));
           if (safeWorkTab) {
             try {
               await chrome.tabs.update(safeWorkTab.id, { active: true });
+            } catch (_) {}
+          } else {
+            try {
+              await chrome.tabs.create({ windowId: win.id, active: true });
             } catch (_) {}
           }
         }
@@ -224,13 +242,18 @@
           console.warn('TabPulse Focus Mode group error:', err);
         }
 
-        // Sleep (discard) all distraction tabs that are not active & not playing audio
+        // Sleep (discard) all distraction tabs (including playing YouTube/Twitch/X videos, while protecting Spotify/music/calls)
         const refreshedTabs = await chrome.tabs.query({ windowId: win.id });
         for (const t of refreshedTabs) {
           if (!distractionTabIdSet.has(t.id)) continue;
-          if (!isSleepEligible(t, settings)) continue;
+          if (!isSleepEligible(t, settings, { allowLoading: true, allowAudible: true })) continue;
           try {
-            await chrome.tabs.discard(t.id);
+            const discarded = await chrome.tabs.discard(t.id);
+            if (discarded && discarded.id && discarded.id !== t.id) {
+              for (const rec of savedTabRecords) {
+                if (rec.id === t.id) rec.id = discarded.id;
+              }
+            }
             totalSleptTabs++;
           } catch (_) {}
         }

@@ -731,7 +731,7 @@
         if (r.groupedDistractions > 0) {
           showToast(`🎯 Focus ON: Paused ${r.groupedDistractions} distraction tab(s) & slept ${r.sleptTabs}!`);
         } else {
-          showToast('🎯 Focus Mode ON (Icon updated!)');
+          showToast('🎯 Focus ON — no distraction tabs open in this scope');
         }
       } else {
         showToast('🎯 Focus Mode OFF — distractions restored');
